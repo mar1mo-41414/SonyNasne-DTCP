@@ -18,9 +18,9 @@ SIE(旧SCE)製ネットワークレコーダー **nasne CECH-ZNR2J** の **録�
 
 ## 分かっていること
 
-- 録画保存の実形態は **SECUREDTS による復号 + GENERIC-AES セッション(モード `0x4000`)による暗号化**。実効鍵は、ホストが渡す control word をファームウェアが内部状態で解決したもので、**鍵そのものはホスト側のどこにも存在しない**([docs/02](docs/02_dat_encryption_model.md))
+- 録画保存の実形態は **SECUREDTS による復号 + GENERIC-AES セッション(モード `0x4000`)による暗号化**。**実効鍵は、ホスト (dtvtuner) が本体の DTCP 機器 ID から計算して渡す AES-128 鍵そのもの**で、PC だけで再現できる。HDD の `.dat` を PC で復号する [tools/dat-decrypt](tools/dat-decrypt/) がある([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md)。docs/02 §10・§12 の「トークン解決」「E2 棄却」は誤りで、docs/58 で訂正した)
 - DTCP-IP 配信(通常再生)はチップ内閉域で、平文 TS はホストに出ない。一方、リモート視聴(Tp)経路は平文 TS がホストメモリにステージされる設計([docs/03](docs/03_playback_path_and_oracle.md))
-- 「復号に必要な鍵だけ実機から抜いて PC で復号する」形は、鍵がホストに存在しない設計のため成立しない。判定の根拠と残る未確定事項は [docs/04](docs/04_open_questions.md) にある
+- 「復号に必要な鍵だけ実機から抜いて PC で復号する」形は成立する。必要なのは機器 ID (5 バイト、本体裏面ラベル) だけで、実機の起動もチップも要らない([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md))。復号できない録画の例が残っており、未確認事項は docs/58 §4 にある
 - `.dat` 側の解析(実機チップを復号オラクルとして使う方式を含む)の記録は docs/02〜04 が正本
 - 既存録画の取り出しには **DTCP-IP 経由の経路**が使える。正規の資格情報ペアを用意すれば、公式 FW の録画を AKE 経由で復号済み TS として取得できる(DR 録画・3倍録画のどちらも対象)。ツールは [tools/dtcpip-rescue](tools/dtcpip-rescue/)、記録は [docs/48](docs/48_dtcpip_rescue_pipeline.md)・[docs/49](docs/49_dtcpip_rescue_tool_and_windows.md)
 
