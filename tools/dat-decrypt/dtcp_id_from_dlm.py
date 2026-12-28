@@ -2,7 +2,7 @@
 """00110022.dlm (HDD と本体の紐付けファイル) から、本体の DTCP 機器 ID を取り出して表示する。
 
 ``00110022.dlm`` は内蔵 HDD の sys1 (p1。本体上では /disk0) の直下にある 148 バイトのファイルで、本体のチップ個体 ID
-(8 バイト) が入っている。その先頭 5 バイトが、本体裏面の DTCP ラベルの値と同じ DTCP 機器 ID で、
+(8 バイト) が入っている。その先頭 5 バイトが、基板裏面の DTCP シールの値と同じ DTCP 機器 ID で、
 ``nasne_dat_decrypt.py`` / ``nasne_export.py`` / ``decrypt_gui.py`` の復号に使う (docs/58)。
 
 .dlm の暗号は姉妹リポジトリ (SonyNasne-debian) の scripts/dlm_mng.py と dlm_crypto.py が持つ。このツールは鍵を持たず、

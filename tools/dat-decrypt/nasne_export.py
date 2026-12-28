@@ -56,7 +56,7 @@ def parse_dtcp_id(text: str) -> bytes:
         t = t[2:]
     t = "".join(ch for ch in t if ch not in " :-")
     if len(t) != 10 or any(ch not in "0123456789abcdef" for ch in t):
-        raise ValueError("DTCP 機器 ID は 16 進 10 桁 (本体裏面の DTCP ラベルの値) です")
+        raise ValueError("DTCP 機器 ID は 16 進 10 桁 (基板裏面の DTCP シールの値) です")
     return bytes.fromhex(t)
 
 

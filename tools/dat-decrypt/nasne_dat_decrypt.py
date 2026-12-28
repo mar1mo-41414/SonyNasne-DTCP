@@ -2,7 +2,7 @@
 """nasne の録画本体 (.dat) を PC だけで復号する。
 
 公式 FW が HDD に保存した録画 (``<録画>/0001/0000/000.dat`` など) を、本体の DTCP 機器 ID (5 バイト。
-本体裏面の ``DTCP`` ラベルの値) から導いた鍵で AES-128-CBC 復号し、TS にして書き出す。
+基板裏面の ``DTCP`` シールの値) から導いた鍵で AES-128-CBC 復号し、TS にして書き出す。
 仕組みは docs/58_dat_key_derivation_and_pc_decrypt.md にある。
 
 使い方:

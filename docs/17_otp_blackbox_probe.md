@@ -45,7 +45,7 @@ XCode FW の静的解析が到達限界に達した(→ [16](16_xcode_fw_drm_pha
 | kind | 候補 | 長さ | 出所 |
 |---|---|---|---|
 | 1 | 個体チップ ID (生バイト列) | 8 | SPI の INF2 セグメント本体 +0x60 |
-| 2 | DTCP 機器 ID | 5 | kind 1 の先頭 5 バイト (裏面 DTCP ラベルと一致する値、[01](01_dtcp_firmware_analysis.md)) |
+| 2 | DTCP 機器 ID | 5 | kind 1 の先頭 5 バイト (基板裏面の DTCP シールと一致する値、[01](01_dtcp_firmware_analysis.md)) |
 | 3 | INF2 +0x20 の ASCII 文字列の先頭 8 文字 | 8 | INF2 本体 +0x20 (12 バイトの印字可能 ASCII) |
 | 4 | MAC アドレス | 6 | 実機 eth0 (ネットワーク記録で既知) |
 | 5 | チップ ID の 16 進 ASCII 表現の先頭 8 文字 | 8 | kind 1 の hex 表現 (`.hai` の個体 ID 欄に使われる形式の先頭半分) |
