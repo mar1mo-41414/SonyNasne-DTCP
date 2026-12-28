@@ -17,6 +17,20 @@ python tools/dat-decrypt/nasne_dat_decrypt.py --dtcp-id <DTCP機器ID 16進10桁
 - 既定の出力は 188 バイト TS。タイムスタンプ付きの 192 バイト単位で欲しいときは `--keep-timestamp`。
 - 原本の `.dat` は読み取るだけで書き換えない。
 
+## 機器 ID を 00110022.dlm から取り出す (dtcp_id_from_dlm.py)
+
+復号には、本体の DTCP 機器 ID (16 進 10 桁。本体裏面のラベルの値) が要る。ラベルが読めないときは、内蔵 HDD の sys1 (p1) の直下にある `00110022.dlm` (HDD と本体の紐付けファイル。148 バイト) から取り出せる。先頭 5 バイトが機器 ID である。
+
+```bash
+python3 tools/dat-decrypt/dtcp_id_from_dlm.py /path/to/00110022.dlm          # 表示 (ファイルの代わりに、あるディレクトリでもよい)
+python3 tools/dat-decrypt/dtcp_id_from_dlm.py /path/to/00110022.dlm -q       # 10 桁だけを出力
+python3 tools/dat-decrypt/dtcp_id_from_dlm.py /path/to/00110022.dlm -o id.txt   # ファイルに保存 (所有者のみ読める権限。--dtcp-id-file 用)
+```
+
+- .dlm の暗号は姉妹リポジトリの `scripts/dlm_mng.py` と `dlm_crypto.py` が持つ。このツールは鍵を持たず、`--nasne-scripts DIR` / 環境変数 `NASNE_SCRIPTS` / 隣の `../SonyNasne-debian/scripts` から読み込む。
+- CRC が合わない / 148 バイトでないファイルは、ID を出さずに断る。
+- 機器 ID は個体を特定する値で、知っていれば誰でもその個体の録画を復号できる。表示・保存の扱いに注意し、共有・コミットしない。
+
 ## GUI で復号する (decrypt_gui.py)
 
 dtcpip-rescue の GUI と同じ使い方で、HDD の録画を選んで復号する。DTCP-IP も本体も使わない。
@@ -60,4 +74,4 @@ python3 tools/dat-decrypt/nasne_list_recordings.py --internal <内蔵 HDD のp3�
 内蔵 HDD の録画 4 件 (8 ファイル) と、外付け (ディスク全体 FAT32) の録画 4 件 (10 ファイル。2GiB を超えて 3 ファイルに分割された約 60 分の録画を含む) を全編復号し、全パケットの TS 同期と、抜き取りでの全編デコードを確認済み。
 未検証と既知の限界は [docs/58](../../docs/58_dat_key_derivation_and_pc_decrypt.md) §4 にある (機器 ID は利用者が用意する、DTCP-IP の経路は扱わない、など)。
 録画の一覧 (`nasne_list_recordings.py`) は、別の個体のバックアップの録画 2 件を DTCP-IP 経由の列挙結果と照合して一致を確認し、内蔵 HDD と外付け SSD で動作を確認済み ([docs/59](../../docs/59_hdd_recording_db_and_listing.md) §4)。
-GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、救出物と SHA-256 が一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・機器 ID の取り違え・中止を外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md) §2・§5)。Windows / macOS は未確認。
+GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、復号結果が DTCP-IP 救出物と SHA-256 一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・出力先の指定・元ディスクへの書き込みの拒否・機器 ID の取り違えを外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md) §2・§4)。`dtcp_id_from_dlm.py` は、11.138 の `00110022.dlm` で、取り出した ID がその個体の外付け SSD の録画を復号できる値であることを確認済み。Windows / macOS は未確認。
