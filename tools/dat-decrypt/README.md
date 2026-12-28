@@ -58,7 +58,8 @@ python tools/dat-decrypt/decrypt_gui.py
 - **出力先に、復号した動画 (`<content_id>-<タイトル>.ts`) と、同名の録画情報 JSON (`….ts.json`) を並べて置く。** 動画を移すときは 2 つを一緒に動かす。
 - **復号元のディスクには書き込まない** (元のディスクは保全対象)。出力先が復号元のディスク上なら断る。
 - 出力先の既定は `tools/dat-decrypt/out/` (git 管理外)。dtcpip-rescue の `out/` を指定すれば、DTCP-IP 経由の救出物 (復号した TS はバイト単位で同じ) と同じ場所に並ぶ。救出ツールの `manifest.json` にも載せたいときだけ「manifest にも記録する」を選ぶ (既定では作らない)。
-- 画質 (原本 / モバイル)、番組情報を読める TS への変換 (`ts_fix`)、中止ボタンがある。
+- 画質 (原本 / モバイル)、番組情報を読める TS への変換 (`ts_fix`)、中止ボタンがある。**「原本」は録画した画質** (DR の録画なら DR、3倍の録画なら 3倍) で、一覧の「画質」の列で見分けられる。
+- 状態が「ファイル不足」「本体ファイルが無い」の録画は、録画 DB に載っている大きさと、ディスク上の本体ファイルの合計が合わない。「詳細」ボタン (行のダブルクリックでも可) で内訳が出る。復号は既定で断る。見つかったファイルだけでよいときは「本体ファイルが足りなくても、見つかった分だけ復号する」を選ぶ (CLI は `--allow-incomplete`。足りない部分は抜ける)。意味と原因は [docs/61](../../docs/61_3x_quality_and_file_mismatch.md)。
 - 録画 DB の復号には、下の `nasne_list_recordings.py` と同じく姉妹リポジトリの `scripts/` が要る。
 - 同じ処理は CLI でも使える: `python3 tools/dat-decrypt/nasne_export.py --external <マウント先> --dtcp-id-file <ID を書いたファイル> --content-id <ID> --out-dir <出力先>` (`--content-id` を省くと一覧を表示)。
 - 仕組みと検証は [docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md)。
@@ -75,8 +76,9 @@ python3 tools/dat-decrypt/nasne_list_recordings.py --internal <内蔵 HDD のp3�
 - `--internal` と `--external` は、どちらか片方でもよい (`00000015/` を含むディレクトリを渡す)。内蔵 / 外付けで本体が見るパスが違うので、取り違えない。
 - 録画 DB の暗号は、姉妹リポジトリ SonyNasne-debian の `scripts/` (`nasne_db.py` と `dlm_crypto.py`) で復号する。隣にチェックアウトがあれば自動で見つかる。別の場所なら `--nasne-scripts DIR` か環境変数 `NASNE_SCRIPTS`。
 - 既定では正常に録画が終わったものだけを出す。録画中・中断・失敗も見るには `--all`、1 件だけなら `--content-id <ID>`。
+- `--diagnose` を付けると、JSON の代わりに、本体ファイルが録画 DB の記録と合わない録画の診断を出す (「ファイル不足」の原因の切り分け用。**タイトルは出さない**ので、そのまま相談に貼れる。`--show-title` で出せる)。録画した画質 (DR / 3倍) の内訳も出る。
 - 出力の `recordings[].resources[].files[].path` が、画質ごとの本体ファイル (録画の先頭から順)。これを `nasne_dat_decrypt.py` へその順に渡すと復号できる。
-- 内蔵 HDD (XFS) は `ro,norecovery` で読み取り専用にマウントする。原本は書き換えない。
+- 内蔵 HDD (XFS) は `ro,norecovery` で読み取り専用にマウントする。原本は書き換えない。Linux では `00000015/` の下が root 専用になっていることがあり、その場合は録画が一覧に出ず、「読む権限が無いフォルダがある」という警告が出る (管理者権限で実行する。出力先は復号元のディスクの外にする)。
 - 外字は、確認できた 2 文字だけ変換する (他は `unmapped_private_use` に出る)。項目の対応と限界は [docs/59](../../docs/59_hdd_recording_db_and_listing.md)。
 
 ## 状態

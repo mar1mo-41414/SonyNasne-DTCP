@@ -45,7 +45,13 @@ GENRES = ["ニュース／報道", "スポーツ", "情報／ワイドショー"
 GAIJI = {"\ue0fd": "\U0001F210",         # 手
          "\ue0fe": "\U0001F211"}         # 字
 
-STREAM_ROLE = {1: "original", 4: "mobile"}  # 画質コード → 役割 (観測した 2 種類のみ)
+# 画質コード。1 (DR) と 4 (モバイル) は実機のディスクで観測した。2 (3倍) は公式 FW (dtvtuner) の静的解析で、
+# 録画の画質を URL の ``quality=`` と比べる処理が dr→1 / x3→2 / mobile→4 と対応づけていたことから (docs/61)。
+# 3倍の録画の DB を実際に読んで確かめてはいない。コードが分からなくても使えるよう、役割は画質コードではなく
+# 「モバイル以外で最初の画質 = 原本 (録画した画質)」で決める。
+MOBILE_CODE = 4
+QUALITY_LABEL = {1: "DR", 2: "3倍", 4: "モバイル"}
+SPLIT_SIZE = 0x7FFFFF80                  # 本体ファイル 1 本の最大 (2GiB − 128B。これを超えると次の NNN.dat に分かれる)
 
 
 # --------------------------------------------------------------------------- DB コンテナ
@@ -184,19 +190,66 @@ def side_files(db_root: str, prefix: str, rec_path: str, names: list[str], want)
     return {"size": want, "files": files, "size_matches": bool(files) and total == want}
 
 
+def check_files(size: int | None, found: list[tuple[str, int]] | None, stream_dir: str) -> dict:
+    """本体ファイルの実在と、DB の記録 (``st_c_size``) との突き合わせ。
+
+    status: ok / no_dir (画質のフォルダが無い) / no_files (フォルダはあるが NNN.dat が無い) /
+            short (合計が DB より小さい) / long (合計が DB より大きい) / no_size (DB に大きさが無い)
+    """
+    total = sum(sz for _, sz in (found or []))
+    names = [n for n, _ in (found or [])]
+    expected = -(-size // SPLIT_SIZE) if size else None
+    have = {int(n[:3]) for n in names}
+    out = {"total": total, "expected_files": expected, "missing_numbers": [], "extra_names": [], "other_files": [],
+           "other_dirs": []}
+    if found is None:
+        out["status"] = "no_dir"
+    elif not found:
+        out["status"] = "no_files"
+    elif size is None:
+        out["status"] = "no_size"
+    elif total == size:
+        out["status"] = "ok"
+    else:
+        out["status"] = "short" if total < size else "long"
+    if expected is not None:
+        out["missing_numbers"] = [i for i in range(expected) if i not in have]
+        out["extra_names"] = [n for n in names if int(n[:3]) >= expected]
+    # NNN.dat の形でないファイルと、画質フォルダの下のほかのフォルダ (どんな構成かを報告できるように)
+    try:
+        for n in sorted(os.listdir(stream_dir)):
+            fp = os.path.join(stream_dir, n)
+            if os.path.isfile(fp) and not re.fullmatch(r"\d{3}\.dat", n) and n != "999":   # 999 は全録画にある平文の疎な構造
+                out["other_files"].append({"name": n, "size": os.stat(fp).st_size})
+        parent = os.path.dirname(stream_dir)
+        out["other_dirs"] = sorted(n for n in os.listdir(parent) if os.path.isdir(os.path.join(parent, n)))
+    except OSError:
+        pass
+    return out
+
+
 def build_streams(db_root: str, prefix: str, sc: dict, rec_path: str) -> list[dict]:
     streams = []
+    main_seen = False
     for n in (1, 2, 3):
         q = to_int(sc.get(f"st_q{n}"))
         if not q:
             continue
         size = to_int(sc.get(f"st_c_size{n}"))
-        found = list_dir(os.path.join(db_root, rec_path, f"{q:04d}", "0000"), r"\d{3}\.dat")
+        stream_dir = os.path.join(db_root, rec_path, f"{q:04d}", "0000")
+        found = list_dir(stream_dir, r"\d{3}\.dat")
         files = [file_entry(db_root, f"{rec_path}/{q:04d}/0000/{name}", sz, prefix) for name, sz in (found or [])]
         total = sum(f["size"] for f in files)
+        if q == MOBILE_CODE:
+            role = "mobile"
+        elif not main_seen:
+            role, main_seen = "original", True      # モバイル以外で最初の画質 = 録画した画質 (DR か 3倍)
+        else:
+            role = f"q{q}"
         streams.append({
             "quality_code": q,
-            "role": STREAM_ROLE.get(q, f"q{q}"),
+            "quality_label": QUALITY_LABEL.get(q, f"画質{q}"),
+            "role": role,
             "cleartext_size": size,
             "index_size": to_int(sc.get(f"st_i_size{n}")),
             "duration_seconds": to_int(sc.get(f"st_dur{n}")),
@@ -207,9 +260,45 @@ def build_streams(db_root: str, prefix: str, sc: dict, rec_path: str) -> list[di
             "files": files,
             "files_total_size": total,
             "files_ok": bool(files) and total == size,
+            "files_check": check_files(size, found, stream_dir),
             "packets_192": total // 192 if total % 192 == 0 else None,
         })
     return streams
+
+
+def _gib(n: int) -> str:
+    """バイト数 (1MiB 以上なら GiB 表記を添える)。"""
+    return f"{n} バイト" + (f" ({n / 1024 ** 3:.2f} GiB)" if n >= 1024 ** 2 else "")
+
+
+def describe_stream(stream: dict, rec_path: str = "") -> str:
+    """``files_ok`` でない画質について、DB の記録と実ファイルの食い違いを 1 つの文章にする。"""
+    c = stream.get("files_check") or {}
+    label, size, total = stream.get("quality_label"), stream.get("cleartext_size"), c.get("total", 0)
+    folder = f"{rec_path}/{stream['quality_code']:04d}/0000/" if rec_path else f"{stream['quality_code']:04d}/0000/"
+    st = c.get("status")
+    if st == "ok":
+        return f"{label}: 本体ファイルは DB の記録と一致している"
+    if st == "no_dir":
+        return f"{label}: 本体のフォルダ ({folder}) がディスクに無い。DB には載っているが、本体のファイルが無い"
+    if st == "no_files":
+        return f"{label}: 本体のフォルダ ({folder}) はあるが、NNN.dat が 1 本も無い"
+    if st == "no_size":
+        return f"{label}: DB に大きさの記録が無い (実ファイル合計 {total} バイト)"
+    n = len(stream.get("files", []))
+    gap = abs(size - total)
+    miss = c.get("missing_numbers") or []
+    parts = [f"{label}: DB の記録 {_gib(size)} に対し、実ファイルは {n} 本・合計 {_gib(total)} で、"
+             f"{_gib(gap)} {'不足' if st == 'short' else '多い'}"]
+    if c.get("expected_files"):
+        parts.append(f"記録の大きさからは {c['expected_files']} 本のはず")
+    if miss:
+        parts.append("無い番号: " + ", ".join(f"{i:03d}.dat" for i in miss))
+    if c.get("extra_names"):
+        parts.append("想定より後ろの番号: " + ", ".join(c["extra_names"]))
+    if c.get("other_files"):
+        parts.append("NNN.dat 以外のファイル: " + ", ".join(f"{f['name']} ({f['size']} バイト)" for f in c["other_files"]))
+    return "。".join(parts)
 
 
 def build_event(ci: ET.Element, unmapped: set[str]) -> dict:
@@ -295,7 +384,9 @@ def build_recording(ci: ET.Element, disk: dict, sources: dict) -> dict:
         "copy_control": {k: to_int(sc.get(k)) for k in
                          ("rest_copy_cnt", "cp_ctrl_type", "d_cp_desc", "dr_c_data", "aps_c_data", "cp_ctrl", "c_avl_desc", "cp_r_mode")},
         "resources": streams,
+        "quality": main["quality_label"] if main else None,
         "files_ok": bool(streams) and all(s["files_ok"] for s in streams),
+        "files_problems": [describe_stream(s, rec_path) for s in streams if not s["files_ok"]],
         "thumbnail": side_files(db_root, prefix, rec_path, ["0000/0001/002.dat", "0000/0003/004.dat"], to_int(sc.get("thumb_size"))),
         "chapter": side_files(db_root, prefix, rec_path, ["0000/0004/006.dat", "0000/0004/007.dat"], to_int(sc.get("chapter_size"))),
         "sources": sources,
@@ -325,7 +416,7 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
         warnings.append(f"{DB_DIR}/ が見つからない: {root}")
         return disk, []
 
-    found: dict[str, tuple[ET.Element, dict]] = {}   # cont_id -> (cont_inf, sources)
+    found: dict[str, tuple[ET.Element, dict, ET.Element | None]] = {}   # cont_id -> (cont_inf, sources, もう一方の cont_inf)
     try:
         buckets = sorted(n for n in os.listdir(db_root) if re.fullmatch(r"\d\d", n)
                          and os.path.isdir(os.path.join(db_root, n)))
@@ -333,8 +424,13 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
         warnings.append(f"{DB_DIR}/ を読めない: {e}")
         return disk, []
 
+    unreadable: list[str] = []
     for b in buckets:
         bdir = os.path.join(db_root, b)
+        if not os.access(bdir, os.R_OK | os.X_OK):
+            unreadable.append(b)                      # 読めないのに「録画 0 件」と出すと、録画が無いように見える
+            disk["buckets"].append({"bucket": b, "copy": None, "generation": None, "previous_generation": None, "recordings": 0})
+            continue
         copies = []
         for i, (meta, data) in enumerate(BUCKET_COPIES):
             if os.path.exists(os.path.join(bdir, data)):
@@ -355,7 +451,7 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
             info["previous_generation"] = others[0] if others else None
             for ci in cont_infs(root_el):
                 cid = ci.findtext("cont_id") or ""
-                found[cid] = (ci, {"bucket_db": True, "group_db": False})
+                found[cid] = (ci, {"bucket_db": True, "group_db": False}, None)
                 info["recordings"] += 1
         # 録画 (グループ) ごとの DB。索引に無い録画を拾う (索引が失われた場合の救済) 。
         try:
@@ -364,6 +460,9 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
             groups = []
         for g in groups:
             gp = os.path.join(bdir, g, GROUP_DB)
+            if not os.access(os.path.join(bdir, g), os.R_OK | os.X_OK):
+                unreadable.append(f"{b}/{g}")
+                continue
             if not os.path.isfile(gp):
                 continue
             try:
@@ -375,11 +474,24 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
                 cid = ci.findtext("cont_id") or ""
                 if cid in found:
                     found[cid][1]["group_db"] = True
+                    found[cid] = (found[cid][0], found[cid][1], ci)
                 else:
-                    found[cid] = (ci, {"bucket_db": False, "group_db": True})
+                    found[cid] = (ci, {"bucket_db": False, "group_db": True}, None)
         disk["buckets"].append(info)
 
-    recs = [build_recording(ci, disk, src) for ci, src in found.values()]
+    if unreadable:
+        warnings.append(f"読む権限が無いフォルダがある (バケット {', '.join(unreadable[:8])}{' ほか' if len(unreadable) > 8 else ''})。"
+                        "録画が一覧に出ないのは、このためかもしれない。Linux では、内蔵 HDD の XFS 上の 00000015/ が root 専用になっていることがある "
+                        "(管理者権限で実行するか、権限を確認する)")
+    recs = []
+    for ci, src, alt in found.values():
+        rec = build_recording(ci, disk, {**src, "used": "bucket_db" if src["bucket_db"] else "group_db"})
+        if alt is not None and not rec["files_ok"]:
+            # バケットの索引と録画終了時の DB (ffffffff.dat) で大きさの記録が違う場合に備え、実ファイルと合う方を使う
+            other = build_recording(alt, disk, {**src, "used": "group_db"})
+            if other["files_ok"]:
+                rec = other
+        recs.append(rec)
     return disk, recs
 
 
@@ -413,6 +525,34 @@ def list_recordings(internal: str | None = None, external: str | None = None, sc
             "recordings": recs, "warnings": warnings, "hidden_incomplete": hidden}
 
 
+def diagnose_text(result: dict, show_title: bool = False) -> str:
+    """本体ファイルが DB の記録と合わない録画の診断 (他人に見せて相談できる形。既定ではタイトルを含めない)。"""
+    recs = result["recordings"]
+    bad = [r for r in recs if not r["files_ok"]]
+    labels: dict[str, int] = {}
+    for r in recs:
+        labels[r.get("quality") or "不明"] = labels.get(r.get("quality") or "不明", 0) + 1
+    lines = [f"録画 {len(recs)} 件 (本体ファイルが DB と合う {len(recs) - len(bad)} 件 / 合わない {len(bad)} 件)",
+             "録画した画質の内訳: " + " / ".join(f"{k} {v} 件" for k, v in sorted(labels.items()))]
+    if result.get("hidden_incomplete"):
+        lines.append(f"(正常に終わっていない録画 {result['hidden_incomplete']} 件は、この集計に含まない。--all で含める)")
+    for d in result.get("disks", []):
+        lines.append(f"ディスク {d['storage']}: バケット {len(d['buckets'])} 個、DB を読めなかった箇所 {len(d['warnings'])} 件")
+    for i, r in enumerate(bad, 1):
+        rec = r["recording"]
+        head = (f"[{i}] ディスク {r['disk']} / rec_path {r['rec_path']} / 開始 {(r['date'] or '')[:16].replace('T', ' ')} / "
+                f"長さ {r['duration']} / 結果 {rec['result']}・{rec['state']} / DB の出どころ {r['sources'].get('used')}")
+        lines.append(head + (f" / {r['title']}" if show_title else ""))
+        for s in r["resources"]:
+            lines.append("    " + (describe_stream(s, r["rec_path"]) if not s["files_ok"] else f"{s['quality_label']}: 一致"))
+            c = s["files_check"]
+            if not s["files_ok"] and c.get("other_dirs"):
+                lines.append(f"      画質フォルダの並び: {', '.join(c['other_dirs'])}")
+    if not bad:
+        lines.append("本体ファイルが DB の記録と合わない録画は無かった")
+    return "\n".join(lines)
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -425,6 +565,9 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="正常に終わっていない録画 (録画中・中断・失敗) も出す")
     ap.add_argument("--content-id", action="append", metavar="ID", help="この content_id だけを出す (複数指定可)")
     ap.add_argument("-o", "--output", metavar="FILE", help="JSON の出力先 (既定: 標準出力)")
+    ap.add_argument("--diagnose", action="store_true",
+                    help="JSON の代わりに、本体ファイルが DB の記録と合わない録画の診断を出す (タイトルは出さない)")
+    ap.add_argument("--show-title", action="store_true", help="--diagnose の出力にタイトルも含める")
     a = ap.parse_args()
     if not a.internal and not a.external:
         ap.error("--internal か --external のどちらかは必要です")
@@ -436,6 +579,16 @@ def main() -> int:
     except ValueError as e:
         print(e, file=sys.stderr)
         return 1
+    if a.diagnose:
+        text = diagnose_text(result, a.show_title) + "\n"
+        if a.output:
+            with open(a.output, "w", encoding="utf-8") as f:
+                f.write(text)
+        else:
+            sys.stdout.write(text)
+        for w in result["warnings"]:
+            print(f"警告: {w}", file=sys.stderr)
+        return 0
     hidden = result.pop("hidden_incomplete")
     text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if a.output:

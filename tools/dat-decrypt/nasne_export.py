@@ -41,7 +41,8 @@ import nasne_list_recordings as nlr  # noqa: E402
 import rescue  # noqa: E402  (出力先・manifest・sidecar の作法は救出ツールのものをそのまま使う)
 
 ROLES = ("original", "mobile")
-ROLE_LABEL = {"original": "原本", "mobile": "モバイル"}
+# 「原本」は録画した画質 (DR の録画なら DR、3倍の録画なら 3倍)。救出ツール (DTCP-IP) の既定の取得対象と同じ
+ROLE_LABEL = {"original": "原本 (DR/3倍)", "mobile": "モバイル"}
 DEFAULT_OUT = HERE / "out"    # 出力先の既定 (GUI / CLI で変えられる)
 MIN_SYNC_RATIO = 0.99        # TS 同期するパケットの割合。これ未満は失敗 (機器 ID の取り違えなど)
 SPACE_MARGIN = 64 * 1024 * 1024
@@ -102,7 +103,7 @@ def list_outputs(out_dir: Path) -> list[dict]:
             f = d["fetched"]
             out.append({"title": d.get("title", ""), "file": f.get("file", n[:-5]), "bytes": f.get("bytes"),
                         "sha256": f.get("sha256", ""), "route": "hdd" if str(f.get("tool", "")).startswith("nasne_dat_decrypt") else "dtcpip",
-                        "json": n})
+                        "incomplete": bool(f.get("incomplete")), "json": n})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return out
@@ -158,10 +159,12 @@ def source_path(listing: dict, recording: dict, rel: str) -> str:
 
 def export_recording(config: rescue.Config, listing: dict, recording: dict, base_key: bytes, *,
                      role: str = "original", fix: bool = False, force: bool = False, manifest: bool = False,
-                     progress=None, cancel=None, emit=print) -> bool:
+                     allow_incomplete: bool = False, progress=None, cancel=None, emit=print) -> bool:
     """1 録画を復号して、出力先に動画と録画情報の JSON を並べて置く。成功 (スキップを含む) なら True。
 
     manifest: 救出ツールと共通の manifest.json / SHA256SUMS.txt にも記録する (既定では作らない)。
+    allow_incomplete: 本体ファイルの合計が録画 DB の記録と合わなくても、見つかったファイルだけを復号する。
+        足りない部分は抜け、再生できるのは見つかった範囲だけ。記録の JSON には ``fetched.incomplete`` を書く。
     progress(処理済みバイト, 全体バイト) と cancel (``is_set()`` を持つもの) は任意。失敗・中止のときの
     途中データは ``<出力先>/.<ファイル名>.partial`` に残す (救出ツールと同じ作法)。
     """
@@ -189,12 +192,21 @@ def export_recording(config: rescue.Config, listing: dict, recording: dict, base
         return True
 
     stream = stream_of(recording, role)
-    if stream is None or not stream.get("files"):
-        emit(f"FAILED: {title} (画質 {ROLE_LABEL.get(role, role)} の本体ファイルが見つからない)")
+    if stream is None:
+        emit(f"FAILED: {title} (この録画に画質 {ROLE_LABEL.get(role, role)} は無い)")
         return False
+    if not stream.get("files"):
+        emit(f"FAILED: {title} (画質 {ROLE_LABEL.get(role, role)} の本体ファイルが見つからない。{nlr.describe_stream(stream, recording.get('rec_path', ''))})")
+        return False
+    incomplete = None
     if not stream.get("files_ok"):
-        emit(f"FAILED: {title} (本体ファイルの合計が録画 DB の記録と合わない。録画が途中で終わった可能性がある)")
-        return False
+        detail = nlr.describe_stream(stream, recording.get("rec_path", ""))
+        if not allow_incomplete:
+            emit(f"FAILED: {title} (本体ファイルが録画 DB の記録と合わない。{detail})")
+            emit("  見つかったファイルだけでも復号したいときは「不完全でも復号する」(CLI は --allow-incomplete) を使う")
+            return False
+        incomplete = detail
+        emit(f"注意: {title}: 本体ファイルが録画 DB の記録と合わない。見つかったファイルだけを復号する ({detail})")
     total = stream["files_total_size"]
     try:
         free = shutil.disk_usage(config.out_dir).free
@@ -242,7 +254,7 @@ def export_recording(config: rescue.Config, listing: dict, recording: dict, base
     except (OSError, RuntimeError) as error:
         failure = str(error)
     if failure is None:
-        if writer.n != stream["cleartext_size"]:
+        if incomplete is None and writer.n != stream["cleartext_size"]:
             failure = f"出力 {writer.n} バイトが録画 DB の記録 {stream['cleartext_size']} バイトと違う"
         elif pkts == 0 or sync < pkts * MIN_SYNC_RATIO:
             failure = f"TS 同期するパケットが {sync}/{pkts} しかない (機器 ID が違う録画かもしれない)"
@@ -265,6 +277,8 @@ def export_recording(config: rescue.Config, listing: dict, recording: dict, base
             "role": role, "source_files": [f["path"] for f in stream["files"]],
             "packets": pkts, "sync_packets": sync,
         }
+        if incomplete is not None:
+            sidecar["fetched"]["incomplete"] = incomplete
         entry = {"id": mid, "title": recording.get("title", ""), "file": filename, "bytes": size,
                  "sha256": digest, "fetched_at": fetched_at, "route": "hdd"}
         with rescue.output_update(config) as work:
@@ -282,7 +296,7 @@ def export_recording(config: rescue.Config, listing: dict, recording: dict, base
         emit(f"FAILED: {title} (出力または記録: {error})")
         emit(f"  復号した録画を残しました: {final}" if published else f"  途中データを残しました: {partial}")
         return False
-    emit(f"OK: {filename} ({size} バイト, sha256 {digest})")
+    emit(f"OK: {filename} ({size} バイト, sha256 {digest})" + (" ※不完全 (本体ファイルが足りないぶん、再生できる範囲は短い)" if incomplete is not None else ""))
     return True
 
 
@@ -310,6 +324,8 @@ def main() -> int:
     ap.add_argument("--manifest", action="store_true", help="救出ツールと共通の manifest.json / SHA256SUMS.txt にも記録する")
     ap.add_argument("--fix", action="store_true", help="復号後に ts_fix で番組情報を読める TS も作る (out/fixed/)")
     ap.add_argument("--force", action="store_true", help="既にある出力も作り直す")
+    ap.add_argument("--allow-incomplete", action="store_true",
+                    help="本体ファイルの合計が録画 DB の記録と合わない録画も、見つかったファイルだけで復号する (足りない部分は抜ける)")
     a = ap.parse_args()
     if not a.internal and not a.external:
         ap.error("--internal か --external のどちらかは必要です")
@@ -328,7 +344,9 @@ def main() -> int:
             s = stream_of(r, "original")
             flag = "出力済み" if is_exported(config, r) else ("要確認" if not r["files_ok"] else "")
             print(f"{r['content_id']}  {(r['date'] or '')[:16].replace('T', ' ')}  {r['duration'] or '-':>8}  "
-                  f"{_fmt_size(s['cleartext_size'] if s else None):>9}  {r['disk']:<8} {flag:<6} {r['title']}")
+                  f"{_fmt_size(s['cleartext_size'] if s else None):>9}  {(r.get('quality') or '-'):<4} {r['disk']:<8} {flag:<6} {r['title']}")
+            for problem in r.get("files_problems", []):
+                print(f"    要確認: {problem}")
         print(f"\n{len(recs)} 件。復号するには --content-id <ID> か --all-recordings を付ける (出力先: {config.out_dir})", file=sys.stderr)
         return 0
 
@@ -355,7 +373,7 @@ def main() -> int:
     for r in wanted:
         print(f"== {r['title']}", file=sys.stderr)
         ok += bool(export_recording(config, listing, r, base, role=a.role, fix=a.fix, force=a.force, manifest=a.manifest,
-                                    progress=prog, emit=lambda m: print(m, file=sys.stderr)))
+                                    allow_incomplete=a.allow_incomplete, progress=prog, emit=lambda m: print(m, file=sys.stderr)))
     print(f"{ok}/{len(wanted)} 件成功", file=sys.stderr)
     return 0 if ok == len(wanted) and not missing else 1
 

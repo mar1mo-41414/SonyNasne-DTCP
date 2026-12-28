@@ -39,6 +39,7 @@ DATA_DIR = HERE / "data"
 SETTINGS = DATA_DIR / "gui_settings.json"
 ID_FILE = DATA_DIR / "dtcp_id.txt"
 ROLE_BY_LABEL = {ex.ROLE_LABEL[r]: r for r in ex.ROLES}
+nlr_describe = ex.nlr.describe_stream
 
 
 # --------------------------------------------------------------------------- 設定・ディスク検出
@@ -209,10 +210,11 @@ class DecryptApp(tk.Tk):
         self.run_button.pack(side="left", padx=(6, 0))
         self.stop_button = ttk.Button(bar, text="中止", command=self.cancel.set, state="disabled")
         self.stop_button.pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="詳細", command=self._show_details).pack(side="left", padx=(6, 0))
         ttk.Label(bar, text="画質:").pack(side="left", padx=(14, 2))
         self.role_var = tk.StringVar(value=ex.ROLE_LABEL["original"])
         role_box = ttk.Combobox(bar, textvariable=self.role_var, values=[ex.ROLE_LABEL[r] for r in ex.ROLES],
-                                width=8, state="readonly")
+                                width=12, state="readonly")
         role_box.pack(side="left")
         role_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh_states())
         self.fix_var = tk.BooleanVar(value=False)
@@ -224,16 +226,20 @@ class DecryptApp(tk.Tk):
         self.manifest_var = tk.BooleanVar(value=bool(self.settings.get("manifest", False)))
         ttk.Checkbutton(bar2, text="救出ツールの manifest.json / SHA256SUMS.txt にも記録する (既定では作らない。動画と同名の .ts.json は常に作る)",
                         variable=self.manifest_var).pack(side="left")
+        self.incomplete_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar2, text="本体ファイルが足りなくても、見つかった分だけ復号する", variable=self.incomplete_var).pack(side="left", padx=(16, 0))
 
-        cols = ("title", "date", "channel", "duration", "size", "disk", "state")
+        cols = ("title", "date", "channel", "duration", "quality", "size", "disk", "state")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=9, selectmode="extended")
         labels = {}
-        for c, t, w in (("title", "タイトル", 330), ("date", "日時", 130), ("channel", "チャンネル", 130),
-                        ("duration", "長さ", 70), ("size", "サイズ", 80), ("disk", "ディスク", 60), ("state", "状態", 150)):
+        for c, t, w in (("title", "タイトル", 290), ("date", "日時", 130), ("channel", "チャンネル", 130),
+                        ("duration", "長さ", 70), ("quality", "画質", 50), ("size", "サイズ", 80), ("disk", "ディスク", 60),
+                        ("state", "状態", 250)):
             labels[c] = t
             self.tree.column(c, width=w, anchor="w")
         self.sorter = rg.SortableTree(self.tree, labels, column="date", reverse=True)
         self.tree.pack(fill="both", expand=True, padx=8)
+        self.tree.bind("<Double-1>", lambda _e: self._show_details())
 
         pf = ttk.Frame(self, padding=(8, 4))
         pf.pack(fill="x")
@@ -248,7 +254,7 @@ class DecryptApp(tk.Tk):
         self.mtree = ttk.Treeview(mf, columns=mcols, show="headings", height=5)
         mlabels = {}
         for c, t, w in (("mtitle", "タイトル", 260), ("mfile", "ファイル", 240), ("mbytes", "サイズ", 80),
-                        ("msha", "SHA-256 (先頭16桁)", 130), ("mroute", "経路", 70), ("mverify", "検証", 60)):
+                        ("msha", "SHA-256 (先頭16桁)", 130), ("mroute", "経路", 100), ("mverify", "検証", 60)):
             mlabels[c] = t
             self.mtree.column(c, width=w, anchor="w")
         self.msorter = rg.SortableTree(self.mtree, mlabels)
@@ -380,7 +386,33 @@ class DecryptApp(tk.Tk):
         s = ex.stream_of(r, role)
         if s is None:
             return "この画質は無い"
-        return "未出力" if s["files_ok"] else "ファイルが不足/不一致"
+        if s["files_ok"]:
+            return "未出力"
+        c = s.get("files_check") or {}
+        if c.get("status") in ("no_dir", "no_files"):
+            return "本体ファイルが無い"
+        if c.get("status") == "short":
+            return f"ファイル不足 ({rg.format_bytes(c.get('total'))} / {rg.format_bytes(s['cleartext_size'])})"
+        if c.get("status") == "long":
+            return "ファイルが DB の記録より多い"
+        return "ファイルが不足/不一致"
+
+    def _show_details(self) -> None:
+        """選んだ録画の、本体ファイルと録画 DB の突き合わせをログに出す (「ファイル不足」の原因を見るため)。"""
+        sel = [self.recordings[i] for i in self.tree.selection() if i in self.recordings]
+        if not sel:
+            messagebox.showinfo("詳細", "録画を選択してください (「ファイル不足」などの原因が分かります)")
+            return
+        for r in sel:
+            rec = r["recording"]
+            self._log(f"== {r.get('title')} (ディスク {r['disk']} / rec_path {r['rec_path']} / 結果 {rec['result']}・{rec['state']} / "
+                      f"DB の出どころ {r['sources'].get('used')})")
+            for st in r["resources"]:
+                self._log("  " + (nlr_describe(st, r["rec_path"]) if not st["files_ok"] else f"{st['quality_label']}: 本体ファイルは DB の記録と一致 "
+                                                                                             f"({len(st['files'])} 本・{st['files_total_size']} バイト)"))
+                c = st.get("files_check") or {}
+                if not st["files_ok"] and c.get("other_dirs"):
+                    self._log(f"    画質フォルダの並び: {', '.join(c['other_dirs'])}")
 
     def _refresh_states(self) -> None:
         for iid, r in self.recordings.items():
@@ -399,9 +431,10 @@ class DecryptApp(tk.Tk):
             date = (r["date"] or "").replace("T", " ")[:16]
             disk = {"internal": "内蔵", "external": "外付け"}.get(r["disk"], r["disk"])
             self.tree.insert("", "end", iid=iid, values=(r["title"], date, r["channel_name"], r["duration"] or "",
-                                                         rg.format_bytes(size), disk, self._state_text(r)))
+                                                         r.get("quality") or "", rg.format_bytes(size), disk, self._state_text(r)))
             self.sorter.set_keys(iid, {"title": rg.text_key(r["title"]), "date": date or None,
                                        "channel": rg.text_key(r["channel_name"]), "duration": rg.duration_key(r["duration"]),
+                                       "quality": rg.text_key(r.get("quality") or ""),
                                        "size": rg.number_key(size), "disk": rg.text_key(disk), "state": None})
         self.sorter.apply()
         self._refresh_outputs()           # 出力先を変えた場合も、一覧を読んだ時点で表を合わせる
@@ -437,7 +470,7 @@ class DecryptApp(tk.Tk):
             messagebox.showerror("復号", conflict)
             return
         listing, role, fix = self.listing, ROLE_BY_LABEL.get(self.role_var.get(), "original"), self.fix_var.get()
-        manifest = self.manifest_var.get()
+        manifest, allow_incomplete = self.manifest_var.get(), self.incomplete_var.get()
         self.cancel.clear()
         self.busy = True
         self.run_button.config(state="disabled")
@@ -456,6 +489,7 @@ class DecryptApp(tk.Tk):
                 self.prog = (0, 0, time.monotonic())
                 try:
                     good = ex.export_recording(config, listing, r, base, role=role, fix=fix, manifest=manifest,
+                                               allow_incomplete=allow_incomplete,
                                                progress=lambda d, t: setattr(self, "prog", (d, t, self.prog[2])),
                                                cancel=self.cancel, emit=emit)
                 except Exception as e:
@@ -491,7 +525,7 @@ class DecryptApp(tk.Tk):
         self.msorter.clear()
         for e in ex.list_outputs(self._config().out_dir):
             res = (results or {}).get(e["json"], "")
-            route = "HDD" if e["route"] == "hdd" else "DTCP-IP"
+            route = ("HDD" if e["route"] == "hdd" else "DTCP-IP") + (" (不完全)" if e.get("incomplete") else "")
             self.mtree.insert("", "end", iid=e["json"], values=(e["title"], e["file"], rg.format_bytes(e["bytes"]),
                                                                 e["sha256"][:16], route, res))
             self.msorter.set_keys(e["json"], {"mtitle": rg.text_key(e["title"]), "mfile": rg.text_key(e["file"]),

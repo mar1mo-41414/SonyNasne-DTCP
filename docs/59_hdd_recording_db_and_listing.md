@@ -60,13 +60,13 @@ DB コンテナを復号すると XML (`<pvr_db_manage><cont_inf_tbl><cont_inf>�
 | `long_description` | 同上の先頭 1 項目 | 項目名を全角 8 字ぶんの幅にそろえる (§5.2) |
 | `genres` / `genre_codes` | `evt_gnr_*` (先頭 `evt_gnr_num` 件) | 第 1 ジャンルの名前 (ARIB)。重複は除く |
 | `remaining_copy_count` | `rest_copy_cnt` | ダビング 10 の残り回数 |
-| `resources[]` | `st_q1`〜`st_q3` (0 は無し) | 画質ごと。`cleartext_size` = `st_c_size*`、`role`: 1 = `original`、4 = `mobile` |
+| `resources[]` | `st_q1`〜`st_q3` (0 は無し) | 画質ごと。`cleartext_size` = `st_c_size*`、`role`: コード 4 = `mobile`、それ以外で最初のもの = `original` (録画した画質)、ほかは `q<コード>`。`quality_label` は 1 = DR、2 = 3倍、4 = モバイル ([docs/61](61_3x_quality_and_file_mismatch.md)) |
 | `resources[].files[]` | 実ファイル `rec_path/QQQQ/0000/NNN.dat` | DB ではなくファイルシステムから列挙。`disk_path` は本体が見るパス |
 | `recording.*` | `rec_result` `rec_stat` `r_start` `r_end` `s_start` `s_end` `nw_id` `ts_id` `svc_id` ほか | `complete` = `Success` かつ `Idle` |
 | `copy_control` | `cp_ctrl_type` `d_cp_desc` `dr_c_data` `aps_c_data` `cp_ctrl` `c_avl_desc` `cp_r_mode` | 生の値 |
 | `raw` | `cont_inf` 直下のスカラーの全項目 | 上の表に無いものはここ |
 
-録画の整合を見るための項目として、`resources[].files_ok` (実ファイルの合計 = `st_c_size`)、`files_total_size`、`packets_192` (192 バイト単位のパケット数。割り切れないと null)、`thumbnail` / `chapter` の `size_matches` を出す。
+録画の整合を見るための項目として、`resources[].files_ok` (実ファイルの合計 = `st_c_size`)、`files_check` (合わないときの内訳: 状態、何本のはずか、無い番号、`NNN.dat` 以外のファイル、画質フォルダの並び)、録画ごとの `files_problems` (その説明文)、`files_total_size`、`packets_192` (192 バイト単位のパケット数。割り切れないと null)、`thumbnail` / `chapter` の `size_matches` を出す。
 
 ## 4. 検証
 
@@ -103,7 +103,7 @@ DLNA の `long_description` は、**先頭 1 項目だけ**で、`項目名 + 3 
 ### 5.3 その他
 
 - `date` は `r_start` (2/2 一致)。ただし、以前の DLNA 列挙 (9 件) には、`date` が `content_id` の時刻部より 1 秒遅いものが 3 件あった。DB 側でその差の由来は未確認。
-- `role` は画質コード 1 / 4 の 2 種類しか観測していない (それ以外は `q<コード>`)。
+- 画質コードは 1 (DR) と 4 (モバイル) しか実機のディスクで観測していない。2 (3倍) は、公式 FW の静的解析で読み、実機の HDD の 3倍録画の DB で確認した (`st_q1` = 2、本体は `0002/0000/`。[docs/61](61_3x_quality_and_file_mismatch.md))。`role` はコードの対応ではなく「モバイル以外で最初 = 原本」で決めるので、未知のコードでも原本として扱える。
 - バケット DB は 51,200 バイト固定で、1 バケットに入る録画の数に上限があるはず (未確認)。グループの `ffffffff.dat` も読むので、一覧からは漏れない。
 - 録画を削除したあとに、グループの `ffffffff.dat` が残るかは未確認 (残るなら、削除済みの録画も一覧に出る)。出どころは `sources` で区別できる。
 - 内蔵 HDD の XFS は、ジャーナルの再生をしないよう `ro,norecovery` でマウントして読んだ。
