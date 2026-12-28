@@ -20,4 +20,4 @@ python tools/dat-decrypt/nasne_dat_decrypt.py --dtcp-id <DTCP機器ID 16進10桁
 ## 状態
 
 内蔵 HDD の録画 4 件 (8 ファイル) と、外付け (ディスク全体 FAT32) の録画 4 件 (10 ファイル。2GiB を超えて 3 ファイルに分割された約 60 分の録画を含む) を全編復号し、全パケットの TS 同期と、抜き取りでの全編デコードを確認済み。
-未検証と既知の限界は [docs/58](../../docs/58_dat_key_derivation_and_pc_decrypt.md) §4 にある (別の個体・時期の試料に復号できないものがある、など)。
+未検証と既知の限界は [docs/58](../../docs/58_dat_key_derivation_and_pc_decrypt.md) §4 にある (機器 ID は利用者が用意する、DTCP-IP の経路は扱わない、など)。
