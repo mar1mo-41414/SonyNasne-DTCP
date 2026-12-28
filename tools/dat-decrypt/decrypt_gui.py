@@ -4,11 +4,13 @@
 dtcpip-rescue の GUI と同じ使い方で、DTCP-IP も本体も使わず、PC につないだ HDD から録画を選んで復号する:
   1. 内蔵 HDD (p3) / 外付けのマウント先を選ぶ (「自動検出」もある)
   2. 本体裏面の DTCP 機器 ID を入れる
-  3. 「録画一覧を読む」→ 録画を選ぶ → 「選択した録画を復号」
+  3. 出力先 (動画を置く場所) を選ぶ
+  4. 「録画一覧を読む」→ 録画を選ぶ → 「選択した録画を復号」
 
-出力は dtcpip-rescue と同じ out/ に、同じ名前・同じ manifest・同じ .ts.json で置く (DTCP-IP 経由で救出した録画と
-バイト単位で同じ。既にある録画はスキップ)。ファイルの扱い・出力の作法は nasne_export.py にあり、この GUI は
-その上の画面だけである。
+出力先には、復号した動画 (``<content_id>-<タイトル>.ts``) と、その録画情報の JSON (同名の ``.ts.json``。番組名・日時・
+ジャンル・サイズ・復号の記録) を並べて置く。復号元のディスクには書き込まない (元のディスクは保全対象。出力先が
+復号元のディスク上なら断る)。ファイルの扱いは nasne_export.py にあり、この GUI はその上の画面だけである。
+出力先に dtcpip-rescue の out/ を選べば、DTCP-IP 経由で救出した録画 (同じ名前・同じ形) と並ぶ。
 
 機器 ID は個体を特定する値。画面では伏せ字にし、ログ・記録・出力のどこにも書かない。「この PC に保存」を選んだときだけ、
 data/dtcp_id.txt に (所有者のみ読める権限で) 書く。
@@ -139,7 +141,7 @@ class DecryptApp(tk.Tk):
         self.title("nasne 録画復号ツール (HDD → PC)")
         self.geometry("1020x760")
         self.settings = load_settings()
-        self.config_rescue = rescue.resolve_config(out_dir=self.settings.get("out_dir") or None)
+        self.config_rescue = rescue.resolve_config(out_dir=self.settings.get("out_dir") or str(ex.DEFAULT_OUT))
         self.events: queue.Queue = queue.Queue()
         self.listing: dict | None = None
         self.recordings: dict[str, dict] = {}
@@ -150,7 +152,7 @@ class DecryptApp(tk.Tk):
         self.prog_title = ""
 
         self._build()
-        self._refresh_manifest()
+        self._refresh_outputs()
         self.after(120, self._drain)
         self.after(300, self._poll_progress)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -191,7 +193,7 @@ class DecryptApp(tk.Tk):
         ttk.Checkbutton(idf, text="この PC に保存 (data/dtcp_id.txt)", variable=self.remember_var).pack(side="left", padx=(8, 0))
         ttk.Label(idf, text="(個体を特定する値。共有しない)").pack(side="left", padx=(12, 0))
 
-        row(3, "出力先 (dtcpip-rescue と同じ out/):", self.out_var, lambda: self._pick(self.out_var, "出力先"),
+        row(3, "出力先 (動画と録画情報 JSON を置く場所):", self.out_var, lambda: self._pick(self.out_var, "出力先 (動画を置く場所)"),
             ttk.Button(top, text="フォルダを開く", command=self._open_out))
         row(4, "録画 DB の復号に使う scripts/:", self.scripts_var, lambda: self._pick(self.scripts_var, "SonyNasne-debian の scripts/"))
         ttk.Label(top, text="空欄 = 隣の SonyNasne-debian/scripts か環境変数 NASNE_SCRIPTS").grid(row=5, column=1, sticky="w", padx=4)
@@ -215,6 +217,11 @@ class DecryptApp(tk.Tk):
         ttk.Checkbutton(bar, text="番組情報を読める TS にも変換する", variable=self.fix_var).pack(side="left", padx=(12, 0))
         self.all_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="正常に終わっていない録画も表示", variable=self.all_var).pack(side="left", padx=(12, 0))
+        bar2 = ttk.Frame(self, padding=(8, 0, 8, 4))
+        bar2.pack(fill="x")
+        self.manifest_var = tk.BooleanVar(value=bool(self.settings.get("manifest", False)))
+        ttk.Checkbutton(bar2, text="救出ツールの manifest.json / SHA256SUMS.txt にも記録する (既定では作らない。動画と同名の .ts.json は常に作る)",
+                        variable=self.manifest_var).pack(side="left")
 
         cols = ("title", "date", "channel", "duration", "size", "disk", "state")
         self.tree = ttk.Treeview(self, columns=cols, show="headings", height=9, selectmode="extended")
@@ -233,7 +240,7 @@ class DecryptApp(tk.Tk):
         self.progress_var = tk.StringVar()
         ttk.Label(pf, textvariable=self.progress_var).pack(side="left", padx=(8, 0))
 
-        mf = ttk.LabelFrame(self, text="出力済み (manifest。DTCP-IP 経由の救出物と共通)", padding=4)
+        mf = ttk.LabelFrame(self, text="出力済み (出力先の .ts.json から。DTCP-IP 経由の救出物も並ぶ)", padding=4)
         mf.pack(fill="both", expand=True, padx=8, pady=(2, 4))
         mcols = ("mtitle", "mfile", "mbytes", "msha", "mroute", "mverify")
         self.mtree = ttk.Treeview(mf, columns=mcols, show="headings", height=5)
@@ -265,7 +272,7 @@ class DecryptApp(tk.Tk):
 
     def _open_out(self) -> None:
         try:
-            folder = Path(self.out_var.get().strip() or self.config_rescue.out_dir)
+            folder = Path(self.out_var.get().strip() or ex.DEFAULT_OUT)
             folder.mkdir(parents=True, exist_ok=True)
             open_folder(folder)
         except Exception as e:
@@ -297,12 +304,13 @@ class DecryptApp(tk.Tk):
 
     def _save_settings(self) -> None:
         save_settings({"internal": self.internal_var.get().strip(), "external": self.external_var.get().strip(),
-                       "out_dir": self.out_var.get().strip(), "scripts": self.scripts_var.get().strip()})
+                       "out_dir": self.out_var.get().strip(), "scripts": self.scripts_var.get().strip(),
+                       "manifest": self.manifest_var.get()})
 
     # ---- 設定の確定
     def _config(self) -> rescue.Config:
         out = self.out_var.get().strip()
-        self.config_rescue = rescue.resolve_config(out_dir=out or None)
+        self.config_rescue = rescue.resolve_config(out_dir=out or str(ex.DEFAULT_OUT))
         return self.config_rescue
 
     def _disks(self) -> tuple[str | None, str | None]:
@@ -334,9 +342,9 @@ class DecryptApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _state_text(self, r: dict, done: set[str]) -> str:
+    def _state_text(self, r: dict) -> str:
         role = ROLE_BY_LABEL.get(self.role_var.get(), "original")
-        if ex.manifest_id(r, role) in done:
+        if ex.is_exported(self._config(), r, role):
             return "出力済み"
         if not r["recording"]["complete"]:
             return "録画が正常に終わっていない"
@@ -346,16 +354,14 @@ class DecryptApp(tk.Tk):
         return "未出力" if s["files_ok"] else "ファイルが不足/不一致"
 
     def _refresh_states(self) -> None:
-        done = ex.exported_ids(self._config())
         for iid, r in self.recordings.items():
-            self.tree.set(iid, "state", self._state_text(r, done))
+            self.tree.set(iid, "state", self._state_text(r))
 
     def _show_listing(self, listing: dict, quiet: bool = False) -> None:
         self.listing = listing
         self.tree.delete(*self.tree.get_children())
         self.sorter.clear()
         self.recordings.clear()
-        done = ex.exported_ids(self._config())
         for r in listing["recordings"]:
             iid = r["content_id"] or r["cont_id"]
             self.recordings[iid] = r
@@ -364,12 +370,12 @@ class DecryptApp(tk.Tk):
             date = (r["date"] or "").replace("T", " ")[:16]
             disk = {"internal": "内蔵", "external": "外付け"}.get(r["disk"], r["disk"])
             self.tree.insert("", "end", iid=iid, values=(r["title"], date, r["channel_name"], r["duration"] or "",
-                                                         rg.format_bytes(size), disk, self._state_text(r, done)))
+                                                         rg.format_bytes(size), disk, self._state_text(r)))
             self.sorter.set_keys(iid, {"title": rg.text_key(r["title"]), "date": date or None,
                                        "channel": rg.text_key(r["channel_name"]), "duration": rg.duration_key(r["duration"]),
                                        "size": rg.number_key(size), "disk": rg.text_key(disk), "state": None})
         self.sorter.apply()
-        self._refresh_manifest()          # 出力先を変えた場合も、一覧を読んだ時点で表を合わせる
+        self._refresh_outputs()           # 出力先を変えた場合も、一覧を読んだ時点で表を合わせる
         if quiet:
             return
         self._log(f"録画 {len(self.recordings)} 件を読みました" +
@@ -397,7 +403,12 @@ class DecryptApp(tk.Tk):
         write_saved_id(self.id_var.get() if self.remember_var.get() else None)
         self._save_settings()
         config = self._config()
+        conflict = ex.source_conflict(config.out_dir, self.listing)
+        if conflict:
+            messagebox.showerror("復号", conflict)
+            return
         listing, role, fix = self.listing, ROLE_BY_LABEL.get(self.role_var.get(), "original"), self.fix_var.get()
+        manifest = self.manifest_var.get()
         self.cancel.clear()
         self.busy = True
         self.run_button.config(state="disabled")
@@ -415,7 +426,7 @@ class DecryptApp(tk.Tk):
                 self.events.put(("begin", r.get("title") or ""))
                 self.prog = (0, 0, time.monotonic())
                 try:
-                    good = ex.export_recording(config, listing, r, base, role=role, fix=fix,
+                    good = ex.export_recording(config, listing, r, base, role=role, fix=fix, manifest=manifest,
                                                progress=lambda d, t: setattr(self, "prog", (d, t, self.prog[2])),
                                                cancel=self.cancel, emit=emit)
                 except Exception as e:
@@ -445,37 +456,32 @@ class DecryptApp(tk.Tk):
                 self.progress_var.set(f"{rg.format_bytes(done)} / {rg.format_bytes(total)} ({pct:.0f}%){self._rate(now, done)}  {title}")
         self.after(300, self._poll_progress)
 
-    # ---- manifest
-    def _refresh_manifest(self, results: dict[str, str] | None = None) -> None:
+    # ---- 出力済み (出力先の .ts.json から)
+    def _refresh_outputs(self, results: dict[str, str] | None = None) -> None:
         self.mtree.delete(*self.mtree.get_children())
         self.msorter.clear()
-        try:
-            entries = rescue.read_manifest(self._config())
-        except Exception as e:
-            self._log(f"manifest を読めませんでした: {e!r}")
-            return
-        for e in entries:
-            res = (results or {}).get(e["id"], "")
-            route = "HDD" if e.get("route") == "hdd" else "DTCP-IP"
-            self.mtree.insert("", "end", iid=e["id"], values=(e.get("title", ""), e.get("file", ""),
-                                                              rg.format_bytes(e.get("bytes")), e.get("sha256", "")[:16], route, res))
-            self.msorter.set_keys(e["id"], {"mtitle": rg.text_key(e.get("title")), "mfile": rg.text_key(e.get("file")),
-                                            "mbytes": rg.number_key(e.get("bytes")), "msha": rg.text_key(e.get("sha256")),
-                                            "mroute": rg.text_key(route), "mverify": rg.text_key(res)})
+        for e in ex.list_outputs(self._config().out_dir):
+            res = (results or {}).get(e["json"], "")
+            route = "HDD" if e["route"] == "hdd" else "DTCP-IP"
+            self.mtree.insert("", "end", iid=e["json"], values=(e["title"], e["file"], rg.format_bytes(e["bytes"]),
+                                                                e["sha256"][:16], route, res))
+            self.msorter.set_keys(e["json"], {"mtitle": rg.text_key(e["title"]), "mfile": rg.text_key(e["file"]),
+                                              "mbytes": rg.number_key(e["bytes"]), "msha": rg.text_key(e["sha256"]),
+                                              "mroute": rg.text_key(route), "mverify": rg.text_key(res)})
         self.msorter.apply()
 
     def _start_verify(self) -> None:
-        config = self._config()
+        out_dir = self._config().out_dir
 
         def worker() -> None:
             out: dict[str, str] = {}
-            for e in rescue.read_manifest(config):
-                p = config.out_dir / e["file"]
-                out[e["id"]] = "ファイルなし" if not p.exists() else ("OK" if rescue.sha256_of(p) == e["sha256"] else "不一致")
+            for e in ex.list_outputs(out_dir):
+                p = out_dir / e["file"]
+                out[e["json"]] = "ファイルなし" if not p.exists() else ("OK" if rescue.sha256_of(p) == e["sha256"] else "不一致")
             self.events.put(("verified", out))
 
         threading.Thread(target=worker, daemon=True).start()
-        self._log("manifest のハッシュを検証しています…")
+        self._log("出力済みファイルのハッシュを検証しています…")
 
     # ---- イベント
     def _drain(self) -> None:
@@ -509,10 +515,10 @@ class DecryptApp(tk.Tk):
                     self.progress["value"] = 100 if ok == total else 0
                     self.progress_var.set("")
                     self._log(("中止: " if self.cancel.is_set() else "完了: ") + f"{ok}/{total} 件成功")
-                    self._refresh_manifest()
+                    self._refresh_outputs()
                     self._refresh_states()
                 elif kind == "verified":
-                    self._refresh_manifest(payload)
+                    self._refresh_outputs(payload)
                     self._log("ハッシュ検証が終わりました")
         except queue.Empty:
             pass

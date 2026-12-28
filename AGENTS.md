@@ -65,7 +65,7 @@ docs/
 
 tools/
 ├─ dtcpip-rescue/   DTCP-IP 救出ツール(CLI / GUI)。使い方は tools/dtcpip-rescue/README.md、内部の仕組みは docs/50
-└─ dat-decrypt/     HDD の録画を PC だけで復号するツール (CLI / GUI。出力は dtcpip-rescue と共通の out/) と、HDD の録画 DB から録画情報を JSON にするツール。使い方は tools/dat-decrypt/README.md、仕組みは docs/58・docs/59・docs/60
+└─ dat-decrypt/     HDD の録画を PC だけで復号するツール (CLI / GUI。指定した出力先に、復号した動画と同名の録画情報 JSON を置く。元ディスクには書かない) と、HDD の録画 DB から録画情報を JSON にするツール。使い方は tools/dat-decrypt/README.md、仕組みは docs/58・docs/59・docs/60
 ```
 
 - 新しい文書は、docs/README.md の索引で次に空いている番号を確認してから `NN_topic.md`(番号 + 内容が分かる英語名)で作る。既存文書の続きで足りる内容は、新規文書にせず節を足す。

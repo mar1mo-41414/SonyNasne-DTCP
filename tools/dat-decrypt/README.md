@@ -28,14 +28,16 @@ python tools/dat-decrypt/decrypt_gui.py
 
 1. 内蔵 HDD (データ区画) と外付けのマウント先を選ぶ (「自動検出」もある)。Linux では `python3-tk` が別途要ることがある。
 2. 本体裏面の DTCP 機器 ID を入れる (伏せ字。「この PC に保存」を選んだときだけ `data/dtcp_id.txt` に書く)。
-3. 「録画一覧を読む」→ 録画を選ぶ → 「選択した録画を復号」。
+3. **出力先 (動画を置く場所) を選ぶ。**
+4. 「録画一覧を読む」→ 録画を選ぶ → 「選択した録画を復号」。
 
-- **出力は dtcpip-rescue と同じ `out/`** に、同じファイル名 (`<content_id>-<タイトル>.ts`)・同じ manifest・同じ `.ts.json` で置く。DTCP-IP 経由で救出した録画とバイト単位で同じで、既にある録画はスキップする。出力先は画面で変えられる。
-- 復号元のディスクには書き込まない。
+- **出力先に、復号した動画 (`<content_id>-<タイトル>.ts`) と、同名の録画情報 JSON (`….ts.json`) を並べて置く。** 動画を移すときは 2 つを一緒に動かす。
+- **復号元のディスクには書き込まない** (元のディスクは保全対象)。出力先が復号元のディスク上なら断る。
+- 出力先の既定は `tools/dat-decrypt/out/` (git 管理外)。dtcpip-rescue の `out/` を指定すれば、DTCP-IP 経由の救出物 (復号した TS はバイト単位で同じ) と同じ場所に並ぶ。救出ツールの `manifest.json` にも載せたいときだけ「manifest にも記録する」を選ぶ (既定では作らない)。
 - 画質 (原本 / モバイル)、番組情報を読める TS への変換 (`ts_fix`)、中止ボタンがある。
 - 録画 DB の復号には、下の `nasne_list_recordings.py` と同じく姉妹リポジトリの `scripts/` が要る。
-- 同じ処理は CLI でも使える: `python3 tools/dat-decrypt/nasne_export.py --external <マウント先> --dtcp-id-file <ID を書いたファイル> --content-id <ID>` (`--content-id` を省くと一覧を表示)。
-- 仕組みと検証は [docs/60](../../docs/60_pc_decrypt_gui_and_shared_output.md)。
+- 同じ処理は CLI でも使える: `python3 tools/dat-decrypt/nasne_export.py --external <マウント先> --dtcp-id-file <ID を書いたファイル> --content-id <ID> --out-dir <出力先>` (`--content-id` を省くと一覧を表示)。
+- 仕組みと検証は [docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md)。
 
 ## 録画の一覧を JSON で取り出す (nasne_list_recordings.py)
 
@@ -58,4 +60,4 @@ python3 tools/dat-decrypt/nasne_list_recordings.py --internal <内蔵 HDD のp3�
 内蔵 HDD の録画 4 件 (8 ファイル) と、外付け (ディスク全体 FAT32) の録画 4 件 (10 ファイル。2GiB を超えて 3 ファイルに分割された約 60 分の録画を含む) を全編復号し、全パケットの TS 同期と、抜き取りでの全編デコードを確認済み。
 未検証と既知の限界は [docs/58](../../docs/58_dat_key_derivation_and_pc_decrypt.md) §4 にある (機器 ID は利用者が用意する、DTCP-IP の経路は扱わない、など)。
 録画の一覧 (`nasne_list_recordings.py`) は、別の個体のバックアップの録画 2 件を DTCP-IP 経由の列挙結果と照合して一致を確認し、内蔵 HDD と外付け SSD で動作を確認済み ([docs/59](../../docs/59_hdd_recording_db_and_listing.md) §4)。
-GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、救出物と SHA-256 が一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・機器 ID の取り違え・中止を外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_shared_output.md) §2・§5)。Windows / macOS は未確認。
+GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、救出物と SHA-256 が一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・機器 ID の取り違え・中止を外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md) §2・§5)。Windows / macOS は未確認。

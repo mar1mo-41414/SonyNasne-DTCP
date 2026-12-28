@@ -18,7 +18,7 @@ SIE(旧SCE)製ネットワークレコーダー **nasne CECH-ZNR2J** の **録�
 
 ## 分かっていること
 
-- 録画保存の実形態は **SECUREDTS による復号 + GENERIC-AES セッション(モード `0x4000`)による暗号化**。**実効鍵は、ホスト (dtvtuner) が本体の DTCP 機器 ID から計算して渡す AES-128 鍵そのもの**で、PC だけで再現できる。HDD の `.dat` を PC で復号する [tools/dat-decrypt](tools/dat-decrypt/) がある([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md)。docs/02 §10・§12 の「トークン解決」「E2 棄却」は誤りで、docs/58 で訂正した)。録画の番組名・時刻・サイズなどは、同じ HDD の録画 DB から機器 ID なしで JSON として取り出せる([docs/59](docs/59_hdd_recording_db_and_listing.md))。録画を選んで復号する GUI もあり、結果は DTCP-IP 救出物とバイト単位で同じで、同じ出力先に置く([docs/60](docs/60_pc_decrypt_gui_and_shared_output.md))
+- 録画保存の実形態は **SECUREDTS による復号 + GENERIC-AES セッション(モード `0x4000`)による暗号化**。**実効鍵は、ホスト (dtvtuner) が本体の DTCP 機器 ID から計算して渡す AES-128 鍵そのもの**で、PC だけで再現できる。HDD の `.dat` を PC で復号する [tools/dat-decrypt](tools/dat-decrypt/) がある([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md)。docs/02 §10・§12 の「トークン解決」「E2 棄却」は誤りで、docs/58 で訂正した)。録画の番組名・時刻・サイズなどは、同じ HDD の録画 DB から機器 ID なしで JSON として取り出せる([docs/59](docs/59_hdd_recording_db_and_listing.md))。録画を選んで復号する GUI もあり、指定した出力先に、復号した動画と同名の録画情報 JSON を並べて置く(元のディスクには書かない。結果は DTCP-IP 救出物とバイト単位で同じ。[docs/60](docs/60_pc_decrypt_gui_and_sidecar_json.md))
 - DTCP-IP 配信(通常再生)はチップ内閉域で、平文 TS はホストに出ない。一方、リモート視聴(Tp)経路は平文 TS がホストメモリにステージされる設計([docs/03](docs/03_playback_path_and_oracle.md))
 - 「復号に必要な鍵だけ実機から抜いて PC で復号する」形は成立する。必要なのは機器 ID (5 バイト、本体裏面ラベル) だけで、実機の起動もチップも要らない([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md))。復号できない録画の例が残っており、未確認事項は docs/58 §4 にある
 - `.dat` 側の解析(実機チップを復号オラクルとして使う方式を含む)の記録は docs/02〜04 が正本

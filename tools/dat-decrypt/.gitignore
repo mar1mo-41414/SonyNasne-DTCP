@@ -1,3 +1,4 @@
 # 実行時のデータ (機器 ID の保存先 dtcp_id.txt や GUI の設定)。コミットしない。
 data/
 __pycache__/
+out/

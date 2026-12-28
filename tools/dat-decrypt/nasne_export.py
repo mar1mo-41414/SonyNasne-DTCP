@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""HDD の録画を PC だけで復号し、dtcpip-rescue と同じ out/ に同じ形で置く。
+"""HDD の録画を PC だけで復号し、指定した場所に「復号した動画」と「その録画情報の JSON」を並べて置く。
 
 ``nasne_list_recordings.py`` が読んだ録画の一覧から、選んだ録画の本体 (.dat) を ``nasne_dat_decrypt.py`` の
-鍵で復号し、``tools/dtcpip-rescue`` が DTCP-IP 経由で救出したものと同じ場所・同じ名前・同じ記録で保存する:
+鍵で復号し、出力先 (``--out-dir``。GUI では画面で指定した場所) に置く:
 
-    out/<content_id>-<タイトル>.ts        復号済みの TS (192 バイト単位のタイムスタンプ付き。救出物とバイト単位で同じ)
-    out/<content_id>-<タイトル>.ts.json   録画の情報 + 復号の記録 (SHA-256 つき)
-    out/manifest.json, SHA256SUMS.txt     救出物と共通の記録 (どちらの経路で取った録画も 1 つにまとまる)
-    out/fixed/                            ``--fix`` で番組情報を読める TS に変換したもの (ts_fix.py)
+    <出力先>/<content_id>-<タイトル>.ts        復号済みの TS (192 バイト単位のタイムスタンプ付き)
+    <出力先>/<content_id>-<タイトル>.ts.json   録画の情報 (番組名・日時・ジャンル・サイズなど) + 復号の記録 (SHA-256 つき)
 
-既にある出力 (DTCP-IP 経由で取ったものを含む) はスキップする。復号した TS は、DTCP-IP 経由で救出した同じ録画と
-SHA-256 が一致することを確認している (docs/60)。機器 ID は、このプログラムの出力・ログ・記録のどこにも書かない。
+JSON は動画の隣に置く (動画と同じ場所)。復号元のディスクには書かない (元のディスクは保全対象。出力先が
+復号元のディスク上なら、復号を始める前に断る)。
+
+ファイル名と中身は、DTCP-IP 経由で救出した録画 (tools/dtcpip-rescue) と同じ作法で、復号した TS はそれと
+バイト単位で同じ (docs/60)。出力先に dtcpip-rescue の ``out/`` を指定すれば、救出物と同じ場所に並ぶ。
+``--manifest`` を付けると、救出ツールと共通の ``manifest.json`` / ``SHA256SUMS.txt`` にも記録する (既定では作らない)。
+``--fix`` を付けると、番組情報を読める TS に変換したもの (``fixed/``) も作る。
+
+機器 ID は、このプログラムの出力・ログ・記録のどこにも書かない。
 
 使い方:
     python nasne_export.py --external /path/to/external_disk --dtcp-id-file id.txt            # 一覧を表示
-    python nasne_export.py --external /path/to/external_disk --dtcp-id-file id.txt --content-id <ID>
+    python nasne_export.py --external /path/to/external_disk --dtcp-id-file id.txt --content-id <ID> --out-dir /path/to/videos
 """
 from __future__ import annotations
 
@@ -37,6 +42,7 @@ import rescue  # noqa: E402  (出力先・manifest・sidecar の作法は救出�
 
 ROLES = ("original", "mobile")
 ROLE_LABEL = {"original": "原本", "mobile": "モバイル"}
+DEFAULT_OUT = HERE / "out"    # 出力先の既定 (GUI / CLI で変えられる)
 MIN_SYNC_RATIO = 0.99        # TS 同期するパケットの割合。これ未満は失敗 (機器 ID の取り違えなど)
 SPACE_MARGIN = 64 * 1024 * 1024
 
@@ -75,13 +81,59 @@ def stream_of(recording: dict, role: str) -> dict | None:
     return next((s for s in recording.get("resources", []) if s.get("role") == role), None)
 
 
-def exported_ids(config: rescue.Config) -> set[str]:
-    """out/ の manifest にあり、ファイルも残っている録画の id。"""
+def is_exported(config: rescue.Config, recording: dict, role: str = "original") -> bool:
+    """出力先に、この録画の復号済みファイルがあるか。"""
+    return (config.out_dir / output_name(recording, role)).is_file()
+
+
+def list_outputs(out_dir: Path) -> list[dict]:
+    """出力先の ``*.ts.json`` (録画情報 + 復号/救出の記録) から、出力済みの一覧を作る。
+
+    manifest が無くても動く。DTCP-IP 経由の救出物 (同じ形の .ts.json) も拾い、``route`` で見分ける。
+    """
+    out = []
     try:
-        entries = rescue.read_manifest(config)
-    except (OSError, ValueError, KeyError):
-        return set()
-    return {e["id"] for e in entries if (config.out_dir / e.get("file", "")).is_file()}
+        names = sorted(n for n in os.listdir(out_dir) if n.endswith(".ts.json") and not n.startswith("."))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            d = json.loads((Path(out_dir) / n).read_text(encoding="utf-8"))
+            f = d["fetched"]
+            out.append({"title": d.get("title", ""), "file": f.get("file", n[:-5]), "bytes": f.get("bytes"),
+                        "sha256": f.get("sha256", ""), "route": "hdd" if str(f.get("tool", "")).startswith("nasne_dat_decrypt") else "dtcpip",
+                        "json": n})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def source_conflict(out_dir: Path, listing: dict) -> str | None:
+    """出力先が復号元のディスク上なら、その説明を返す (元のディスクは保全対象で、書き込まない)。
+
+    断るのは、(1) 出力先が復号元のディレクトリの中、(2) 復号元がディスクのマウントポイントそのもので、
+    出力先が同じデバイス上 (別のパスから同じディスクに書く場合)。PC 上のバックアップのコピーを復号元にしたときは、
+    コピーの外であれば同じファイルシステムに出力してよい (断らない)。
+    """
+    probe = Path(out_dir)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        out_real, out_dev = os.path.realpath(probe), os.stat(probe).st_dev
+    except OSError:
+        return None
+    for d in listing.get("disks", []):
+        try:
+            root = os.path.realpath(d["root"])
+            dev = os.stat(root).st_dev
+        except (OSError, TypeError, KeyError):
+            continue
+        inside = out_real == root or out_real.startswith(root.rstrip(os.sep) + os.sep)
+        if inside or (os.path.ismount(root) and out_dev == dev):
+            label = {"internal": "内蔵", "external": "外付け"}.get(d.get("storage"), d.get("storage"))
+            return (f"出力先が復号元のディスク ({label}) 上にあります。元のディスクには書き込まない設計です。"
+                    "別のディスクか、PC 側のフォルダを選んでください")
+    return None
 
 
 class HashingWriter:
@@ -105,23 +157,29 @@ def source_path(listing: dict, recording: dict, rel: str) -> str:
 # --------------------------------------------------------------------------- 1 録画の復号
 
 def export_recording(config: rescue.Config, listing: dict, recording: dict, base_key: bytes, *,
-                     role: str = "original", fix: bool = False, force: bool = False,
+                     role: str = "original", fix: bool = False, force: bool = False, manifest: bool = False,
                      progress=None, cancel=None, emit=print) -> bool:
-    """1 録画を復号して out/ に置く。成功 (スキップを含む) なら True。
+    """1 録画を復号して、出力先に動画と録画情報の JSON を並べて置く。成功 (スキップを含む) なら True。
 
+    manifest: 救出ツールと共通の manifest.json / SHA256SUMS.txt にも記録する (既定では作らない)。
     progress(処理済みバイト, 全体バイト) と cancel (``is_set()`` を持つもの) は任意。失敗・中止のときの
-    途中データは ``out/.<ファイル名>.partial`` に残す (救出ツールと同じ作法)。
+    途中データは ``<出力先>/.<ファイル名>.partial`` に残す (救出ツールと同じ作法)。
     """
     title = recording.get("title") or content_key(recording)
     mid, filename = manifest_id(recording, role), output_name(recording, role)
     final = config.out_dir / filename
     partial = config.out_dir / f".{filename}.partial"
+    conflict = source_conflict(config.out_dir, listing)
+    if conflict:
+        emit(f"FAILED: {title} ({conflict})")
+        return False
     config.out_dir.mkdir(parents=True, exist_ok=True)
 
     if final.exists() and not force:
         try:
             with rescue.output_update(config) as work:
-                rescue.entries_for_output(config, filename, mid)
+                if manifest:
+                    rescue.entries_for_output(config, filename, mid)
                 if fix:
                     rescue.convert_fetched(config, filename, work, emit=emit)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -210,11 +268,12 @@ def export_recording(config: rescue.Config, listing: dict, recording: dict, base
         entry = {"id": mid, "title": recording.get("title", ""), "file": filename, "bytes": size,
                  "sha256": digest, "fetched_at": fetched_at, "route": "hdd"}
         with rescue.output_update(config) as work:
-            entries = rescue.entries_for_output(config, filename, mid)
+            entries = rescue.entries_for_output(config, filename, mid) if manifest else []
             if final.exists() and not force:
                 raise FileExistsError(f"復号中に出力ができた: {filename}")
-            updates = {config.out_dir / f"{filename}.json": json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n",
-                       **rescue.manifest_updates(config, entries, entry)}
+            updates = {config.out_dir / f"{filename}.json": json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n"}
+            if manifest:
+                updates.update(rescue.manifest_updates(config, entries, entry))
             rescue.publish_output(work / "fetch", partial, final, updates)
             published = True
             if fix:
@@ -238,7 +297,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    ap = argparse.ArgumentParser(description="HDD の録画を PC だけで復号し、dtcpip-rescue と同じ out/ に置く。")
+    ap = argparse.ArgumentParser(description="HDD の録画を PC だけで復号し、指定した場所に動画と録画情報の JSON を並べて置く。")
     ap.add_argument("--internal", metavar="DIR", help="内蔵 HDD のデータ区画 (00000015/ を含むディレクトリ)")
     ap.add_argument("--external", metavar="DIR", help="外付けのマウント先 (00000015/ を含むディレクトリ)")
     ap.add_argument("--nasne-scripts", metavar="DIR", help="姉妹リポジトリの scripts/ (既定: 環境変数 NASNE_SCRIPTS)")
@@ -247,7 +306,8 @@ def main() -> int:
     ap.add_argument("--content-id", action="append", metavar="ID", help="復号する録画 (複数指定可)")
     ap.add_argument("--all-recordings", action="store_true", help="一覧にある録画をすべて復号する")
     ap.add_argument("--role", choices=ROLES, default="original", help="復号する画質 (既定: original)")
-    ap.add_argument("--out-dir", metavar="DIR", help="出力先 (既定: dtcpip-rescue と同じ out/)")
+    ap.add_argument("--out-dir", metavar="DIR", help="出力先 (動画とその JSON を置く場所。既定: このツールの out/。復号元のディスク上は不可)")
+    ap.add_argument("--manifest", action="store_true", help="救出ツールと共通の manifest.json / SHA256SUMS.txt にも記録する")
     ap.add_argument("--fix", action="store_true", help="復号後に ts_fix で番組情報を読める TS も作る (out/fixed/)")
     ap.add_argument("--force", action="store_true", help="既にある出力も作り直す")
     a = ap.parse_args()
@@ -262,12 +322,11 @@ def main() -> int:
         print(e, file=sys.stderr)
         return 1
     recs = listing["recordings"]
-    config = rescue.resolve_config(out_dir=a.out_dir)
+    config = rescue.resolve_config(out_dir=a.out_dir or str(DEFAULT_OUT))
     if not a.content_id and not a.all_recordings:
-        done = exported_ids(config)
         for r in recs:
             s = stream_of(r, "original")
-            flag = "出力済み" if manifest_id(r) in done else ("要確認" if not r["files_ok"] else "")
+            flag = "出力済み" if is_exported(config, r) else ("要確認" if not r["files_ok"] else "")
             print(f"{r['content_id']}  {(r['date'] or '')[:16].replace('T', ' ')}  {r['duration'] or '-':>8}  "
                   f"{_fmt_size(s['cleartext_size'] if s else None):>9}  {r['disk']:<8} {flag:<6} {r['title']}")
         print(f"\n{len(recs)} 件。復号するには --content-id <ID> か --all-recordings を付ける (出力先: {config.out_dir})", file=sys.stderr)
@@ -295,7 +354,7 @@ def main() -> int:
 
     for r in wanted:
         print(f"== {r['title']}", file=sys.stderr)
-        ok += bool(export_recording(config, listing, r, base, role=a.role, fix=a.fix, force=a.force,
+        ok += bool(export_recording(config, listing, r, base, role=a.role, fix=a.fix, force=a.force, manifest=a.manifest,
                                     progress=prog, emit=lambda m: print(m, file=sys.stderr)))
     print(f"{ok}/{len(wanted)} 件成功", file=sys.stderr)
     return 0 if ok == len(wanted) and not missing else 1
