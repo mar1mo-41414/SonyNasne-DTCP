@@ -50,6 +50,10 @@ STREAM_ROLE = {1: "original", 4: "mobile"}  # 画質コード → 役割 (観測
 
 # --------------------------------------------------------------------------- DB コンテナ
 
+class DbModuleError(RuntimeError):
+    """姉妹リポジトリの scripts/ (nasne_db.py) が見つからない。"""
+
+
 def load_db_module(hint: str | None):
     """姉妹リポジトリの scripts/nasne_db.py を読み込む (固定鍵はそちらにあり、このツールは持たない)。"""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -65,8 +69,8 @@ def load_db_module(hint: str | None):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod
-    sys.exit("録画 DB の復号に姉妹リポジトリ SonyNasne-debian の scripts/ (nasne_db.py と dlm_crypto.py) が要ります。"
-             "--nasne-scripts DIR か環境変数 NASNE_SCRIPTS で場所を指定してください。")
+    raise DbModuleError("録画 DB の復号に姉妹リポジトリ SonyNasne-debian の scripts/ (nasne_db.py と dlm_crypto.py) が要ります。"
+                        "--nasne-scripts DIR か環境変数 NASNE_SCRIPTS で場所を指定してください。")
 
 
 def read_container(path: str, mod) -> ET.Element:
@@ -379,7 +383,35 @@ def scan_disk(storage: str, root: str, mod) -> tuple[dict, list[dict]]:
     return disk, recs
 
 
-# --------------------------------------------------------------------------- main
+# --------------------------------------------------------------------------- 公開 API / main
+
+def list_recordings(internal: str | None = None, external: str | None = None, scripts: str | None = None,
+                    include_all: bool = False, content_ids: list[str] | None = None) -> dict:
+    """録画の一覧 (JSON にする辞書) を返す。GUI などから使う。
+
+    DbModuleError: scripts/ が見つからない。ValueError: どのディスクにも 00000015/ が無い。
+    正常に終わっていない録画を除いた件数は ``hidden_incomplete`` に入る。
+    """
+    mod = load_db_module(scripts)
+    disks, recs, warnings = [], [], []
+    for storage, root in (("internal", internal), ("external", external)):
+        if root:
+            d, r = scan_disk(storage, root, mod)
+            disks.append(d)
+            recs += r
+            warnings += [f"{storage}: {w}" for w in d["warnings"]]
+    if not any(d["db_root"] for d in disks):
+        raise ValueError("どのディスクにも 00000015/ が見つからない")
+    hidden = 0
+    if not include_all:
+        kept = [r for r in recs if r["recording"]["complete"]]
+        hidden, recs = len(recs) - len(kept), kept
+    if content_ids:
+        recs = [r for r in recs if r["content_id"] in set(content_ids)]
+    recs.sort(key=lambda r: (r["recording"]["start"] or "", r["cont_id"]))
+    return {"source": {"type": "disk", "tool": "nasne_list_recordings.py"}, "disks": disks,
+            "recordings": recs, "warnings": warnings, "hidden_incomplete": hidden}
+
 
 def main() -> int:
     try:
@@ -397,28 +429,14 @@ def main() -> int:
     if not a.internal and not a.external:
         ap.error("--internal か --external のどちらかは必要です")
 
-    mod = load_db_module(a.nasne_scripts)
-    disks, recs, warnings = [], [], []
-    for storage, root in (("internal", a.internal), ("external", a.external)):
-        if root:
-            d, r = scan_disk(storage, root, mod)
-            disks.append(d)
-            recs += r
-            warnings += [f"{storage}: {w}" for w in d["warnings"]]
-    if not any(d["db_root"] for d in disks):
-        print("どのディスクにも 00000015/ が見つからない", file=sys.stderr)
+    try:
+        result = list_recordings(a.internal, a.external, a.nasne_scripts, a.all, a.content_id)
+    except DbModuleError as e:
+        sys.exit(str(e))
+    except ValueError as e:
+        print(e, file=sys.stderr)
         return 1
-
-    hidden = 0
-    if not a.all:
-        kept = [r for r in recs if r["recording"]["complete"]]
-        hidden, recs = len(recs) - len(kept), kept
-    if a.content_id:
-        recs = [r for r in recs if r["content_id"] in set(a.content_id)]
-    recs.sort(key=lambda r: (r["recording"]["start"] or "", r["cont_id"]))
-
-    result = {"source": {"type": "disk", "tool": "nasne_list_recordings.py"}, "disks": disks,
-              "recordings": recs, "warnings": warnings}
+    hidden = result.pop("hidden_incomplete")
     text = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if a.output:
         with open(a.output, "w", encoding="utf-8") as f:
@@ -427,7 +445,7 @@ def main() -> int:
         sys.stdout.write(text)
     if hidden:
         print(f"{hidden} 件 (録画が正常に終わっていないもの) を除外しました。--all で出せます。", file=sys.stderr)
-    for w in warnings:
+    for w in result["warnings"]:
         print(f"警告: {w}", file=sys.stderr)
     return 0
 

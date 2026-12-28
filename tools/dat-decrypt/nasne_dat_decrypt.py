@@ -19,8 +19,20 @@ import sys
 
 try:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    CRYPTO_ERROR = None
 except ImportError:  # pragma: no cover
-    sys.exit("cryptography が必要です: python -m pip install cryptography (venv の中で)")
+    Cipher = algorithms = modes = None
+    CRYPTO_ERROR = "cryptography が必要です: python -m pip install cryptography (venv の中で)"
+
+
+class Cancelled(Exception):
+    """復号の途中で、呼び出し側から中止が要求された。"""
+
+
+def require_crypto() -> None:
+    """cryptography が無ければ RuntimeError (CLI は終了、GUI はダイアログにする)。"""
+    if CRYPTO_ERROR:
+        raise RuntimeError(CRYPTO_ERROR)
 
 # 鍵導出の定数 (アルゴリズム定数であり、個体の値ではない)
 _XOR_TABLE = bytes.fromhex("71f297a543b1d9cc4f02b4fd1966c23d")   # 機器 ID に XOR する表
@@ -72,8 +84,13 @@ def detect_fb(base: bytes, head: bytes) -> int:
     return found[0]
 
 
-def decrypt_file(path, out, base, fb=None, strip_ts=True):
-    """1 ファイルを復号して out へ書く。戻り値は (使った fb, パケット数, 同期したパケット数, 端数バイト数)。"""
+def decrypt_file(path, out, base, fb=None, strip_ts=True, progress=None, cancel=None):
+    """1 ファイルを復号して out へ書く。戻り値は (使った fb, パケット数, 同期したパケット数, 端数バイト数)。
+
+    progress: 16MiB ごとに ``progress(このファイルの処理済みバイト数)`` を呼ぶ。
+    cancel:   ``is_set()`` が真になったら ``Cancelled`` を投げて止める (threading.Event を渡せる)。
+    """
+    require_crypto()
     pkts = sync = 0
     with open(path, "rb") as f:
         if fb is None:
@@ -83,6 +100,8 @@ def decrypt_file(path, out, base, fb=None, strip_ts=True):
         iv = bytes(16)
         carry = b""
         while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
             seg = pos // SEGMENT
             raw = f.read(min(CHUNK, (seg + 1) * SEGMENT - pos))
             if not raw:
@@ -95,12 +114,13 @@ def decrypt_file(path, out, base, fb=None, strip_ts=True):
                 iv = raw[usable - 16:usable]         # 次のチャンクへ続く CBC の IV
             buf = carry + dec + raw[usable:]
             n = len(buf) // PKT
-            for i in range(n):
-                pkts += 1
-                sync += buf[i * PKT + 4] == 0x47
+            pkts += n
+            sync += buf[4:n * PKT:PKT].count(0x47)
             out.write(b"".join(buf[i * PKT + 4:(i + 1) * PKT] for i in range(n)) if strip_ts else buf[:n * PKT])
             carry = buf[n * PKT:]
             pos += len(raw)
+            if progress is not None:
+                progress(pos)
     return fb, pkts, sync, len(carry)
 
 
@@ -113,6 +133,10 @@ def main():
     ap.add_argument("files", nargs="+", help="000.dat, 001.dat ... (この順に連結)")
     a = ap.parse_args()
 
+    try:
+        require_crypto()
+    except RuntimeError as e:
+        sys.exit(str(e))
     base = base_key(bytes.fromhex(a.dtcp_id))
     tp = ts = 0
     with open(a.output, "wb") as out:

@@ -118,4 +118,4 @@ python3 tools/dat-decrypt/nasne_list_recordings.py --internal /mnt/nasne-int --e
 ```
 
 - 正常に終わっていない録画も見たいときは `--all`、1 件だけは `--content-id`。
-- `list.json` の `resources[].files[].path` を、順に `nasne_dat_decrypt.py` へ渡すと復号できる (機器 ID は利用者が用意する)。
+- `list.json` の `resources[].files[].path` を、順に `nasne_dat_decrypt.py` へ渡すと復号できる (機器 ID は利用者が用意する)。録画を選んで復号し、DTCP-IP 救出と同じ `out/` に置く GUI と CLI は [docs/60](60_pc_decrypt_gui_and_shared_output.md)。
