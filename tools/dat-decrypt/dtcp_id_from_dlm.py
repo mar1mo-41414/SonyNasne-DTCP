@@ -19,6 +19,7 @@
 import argparse
 import importlib.util
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -26,8 +27,12 @@ DLM_NAME = "00110022.dlm"
 ID_BYTES = 5
 
 
+class DlmIdError(Exception):
+    """.dlm を読めない・信用できない。メッセージは利用者にそのまま見せてよい (機器 ID の値は含めない)。"""
+
+
 def load_dlm_mng(hint: str | None):
-    """姉妹リポジトリの scripts/dlm_mng.py を読み込む。見つからなければ SystemExit。"""
+    """姉妹リポジトリの scripts/dlm_mng.py を読み込む。見つからなければ DlmIdError。"""
     cands = [hint, os.environ.get("NASNE_SCRIPTS"), os.path.join(HERE, "..", "..", "..", "SonyNasne-debian", "scripts")]
     for d in cands:
         if not d:
@@ -39,26 +44,94 @@ def load_dlm_mng(hint: str | None):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             return mod
-    sys.exit("姉妹リポジトリ SonyNasne-debian の scripts/ (dlm_mng.py と dlm_crypto.py) が見つかりません。"
-             "--nasne-scripts DIR か環境変数 NASNE_SCRIPTS で場所を指定してください。")
+    raise DlmIdError("姉妹リポジトリ SonyNasne-debian の scripts/ (dlm_mng.py と dlm_crypto.py) が見つかりません。"
+                     "--nasne-scripts DIR (GUI は scripts/ の欄) か環境変数 NASNE_SCRIPTS で場所を指定してください。")
 
 
 def read_dtcp_id(path: str, mod) -> bytes:
-    """.dlm を復号して CRC を確かめ、DTCP 機器 ID (5 バイト) を返す。"""
+    """.dlm を復号して CRC を確かめ、DTCP 機器 ID (5 バイト) を返す。読めなければ DlmIdError。"""
     if os.path.isdir(path):
         path = os.path.join(path, DLM_NAME)
     try:
         with open(path, "rb") as f:
             data = f.read()
     except OSError as e:
-        sys.exit(f"読めません: {e}")
+        raise DlmIdError(f"読めません: {e}") from None
     try:
         r = mod.parse(data)
     except Exception as e:  # サイズ違い・形式違いなど (dlm_mng 側の例外の種類に依存しない)
-        sys.exit(f"{DLM_NAME} として読めません ({len(data)} バイト): {e}")
+        raise DlmIdError(f"{DLM_NAME} として読めません ({len(data)} バイト): {e}") from None
     if not r["crc_ok"]:
-        sys.exit("CRC が合いません。壊れた / 別形式のファイルなので、中の ID は信用できません。")
+        raise DlmIdError("CRC が合いません。壊れた / 別形式のファイルなので、中の ID は信用できません。")
     return bytes(r["chipid"][:ID_BYTES])
+
+
+# --------------------------------------------------------------------------- sys1 の場所を探す (GUI 用。Linux のみ)
+
+def _mounts() -> list[tuple[str, str]]:
+    """/proc/mounts の (デバイス, マウント先)。マウント先の空白などの \\040 形式は戻す。"""
+    out = []
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    out.append((parts[0], re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])))
+    except OSError:
+        pass
+    return out
+
+
+def find_sys1_dlm(data_mount: str) -> str | None:
+    """データ区画 (p3) のマウント先から、**同じディスクの**別の区画 (sys1 = p1 など) の直下にある 00110022.dlm を探す。
+
+    マウント先そのもの (サブディレクトリは不可) を指定する。マウントされていない・Linux 以外・別のディスクなら None。
+    PC 自身のディスクや、別の個体のディスクの .dlm を拾わないよう、同じディスクの区画だけを見る。
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    mounts = _mounts()
+    real = os.path.realpath(data_mount)
+    src = next((s for s, m in mounts if s.startswith("/dev/") and os.path.realpath(m) == real), None)
+    if src is None:
+        return None
+    sysdir = os.path.realpath(f"/sys/class/block/{os.path.basename(os.path.realpath(src))}")
+    if not os.path.isfile(os.path.join(sysdir, "partition")):
+        return None                                       # 区画ではない (ディスク全体など)
+    disk_dir = os.path.dirname(sysdir)
+    parts = []
+    for name in os.listdir(disk_dir):
+        try:
+            with open(os.path.join(disk_dir, name, "partition")) as f:
+                parts.append((int(f.read().strip()), name))
+        except (OSError, ValueError):
+            continue
+    mounted: dict[str, list[str]] = {}
+    for s, m in mounts:
+        if s.startswith("/dev/"):
+            mounted.setdefault(os.path.basename(os.path.realpath(s)), []).append(m)
+    for _num, name in sorted(parts):                      # p1 (sys1) から順に
+        for m in mounted.get(name, []):
+            path = os.path.join(m, DLM_NAME)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def candidate_dirs() -> list[str]:
+    """ファイル選択の開始位置の候補: 一般的なマウント先の直下で、00110022.dlm があるディレクトリ。"""
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    found = []
+    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt", "/Volumes"):
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for n in names:
+            d = os.path.join(base, n)
+            if os.path.isfile(os.path.join(d, DLM_NAME)):
+                found.append(d)
+    return found
 
 
 def main() -> int:
@@ -74,7 +147,10 @@ def main() -> int:
     ap.add_argument("--nasne-scripts", metavar="DIR", help="姉妹リポジトリの scripts/ (既定: 環境変数 NASNE_SCRIPTS)")
     a = ap.parse_args()
 
-    dtcp_id = read_dtcp_id(a.dlm, load_dlm_mng(a.nasne_scripts))
+    try:
+        dtcp_id = read_dtcp_id(a.dlm, load_dlm_mng(a.nasne_scripts))
+    except DlmIdError as e:
+        sys.exit(str(e))
     plain = dtcp_id.hex()
 
     if a.output:

@@ -41,7 +41,7 @@ python tools/dat-decrypt/decrypt_gui.py
 ```
 
 1. 内蔵 HDD (データ区画) と外付けのマウント先を選ぶ (「自動検出」もある)。Linux では `python3-tk` が別途要ることがある。
-2. 本体裏面の DTCP 機器 ID を入れる (伏せ字。「この PC に保存」を選んだときだけ `data/dtcp_id.txt` に書く)。
+2. 本体裏面の DTCP 機器 ID を入れる (伏せ字。「この PC に保存」を選んだときだけ `data/dtcp_id.txt` に書く)。ラベルが読めないときは **「dlm から読み込む」** ボタンで `00110022.dlm` から取り込める: 内蔵 HDD が指定されていれば、同じディスクの sys1 (p1) がマウントされている限り自動で読む。外付けだけのとき、または sys1 が見つからないときは、ファイル選択で `00110022.dlm` を選ぶ (Linux 以外では常に選ぶ)。
 3. **出力先 (動画を置く場所) を選ぶ。**
 4. 「録画一覧を読む」→ 録画を選ぶ → 「選択した録画を復号」。
 
@@ -74,4 +74,4 @@ python3 tools/dat-decrypt/nasne_list_recordings.py --internal <内蔵 HDD のp3�
 内蔵 HDD の録画 4 件 (8 ファイル) と、外付け (ディスク全体 FAT32) の録画 4 件 (10 ファイル。2GiB を超えて 3 ファイルに分割された約 60 分の録画を含む) を全編復号し、全パケットの TS 同期と、抜き取りでの全編デコードを確認済み。
 未検証と既知の限界は [docs/58](../../docs/58_dat_key_derivation_and_pc_decrypt.md) §4 にある (機器 ID は利用者が用意する、DTCP-IP の経路は扱わない、など)。
 録画の一覧 (`nasne_list_recordings.py`) は、別の個体のバックアップの録画 2 件を DTCP-IP 経由の列挙結果と照合して一致を確認し、内蔵 HDD と外付け SSD で動作を確認済み ([docs/59](../../docs/59_hdd_recording_db_and_listing.md) §4)。
-GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、復号結果が DTCP-IP 救出物と SHA-256 一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・出力先の指定・元ディスクへの書き込みの拒否・機器 ID の取り違えを外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md) §2・§4)。`dtcp_id_from_dlm.py` は、11.138 の `00110022.dlm` で、取り出した ID がその個体の外付け SSD の録画を復号できる値であることを確認済み。Windows / macOS は未確認。
+GUI と CLI の書き出し (`decrypt_gui.py` / `nasne_export.py`) は、復号結果が DTCP-IP 救出物と SHA-256 一致することを別個体のバックアップの録画 2 件で確認し、GUI の一覧・復号・出力先の指定・元ディスクへの書き込みの拒否・機器 ID の取り違えを外付け SSD の録画で確認済み ([docs/60](../../docs/60_pc_decrypt_gui_and_sidecar_json.md) §2・§4)。`dtcp_id_from_dlm.py` は、11.138 の `00110022.dlm` で、取り出した ID がその個体の外付け SSD の録画を復号できる値であることを確認済み。GUI の「dlm から読み込む」は、実機の内蔵 HDD (データ区画をマウント、sys1 は別区画としてマウント済み) で sys1 からの自動読み込み、外付けのみ・sys1 が見つからない場合の選択、キャンセル、壊れた .dlm の拒否を確認済み。Windows / macOS は未確認。

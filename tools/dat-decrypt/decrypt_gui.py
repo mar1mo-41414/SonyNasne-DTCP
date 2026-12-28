@@ -33,6 +33,7 @@ sys.path.insert(0, str(HERE))
 import nasne_export as ex  # noqa: E402  (nasne_dat_decrypt / nasne_list_recordings / rescue も読み込まれる)
 import rescue  # noqa: E402
 import rescue_gui as rg  # noqa: E402  (表の並べ替え・サイズ表記は救出 GUI のものを使う)
+import dtcp_id_from_dlm as dlm  # noqa: E402  (00110022.dlm から機器 ID を取り出す)
 
 DATA_DIR = HERE / "data"
 SETTINGS = DATA_DIR / "gui_settings.json"
@@ -186,12 +187,13 @@ class DecryptApp(tk.Tk):
 
         ttk.Label(top, text="DTCP 機器 ID (16 進 10 桁):").grid(row=2, column=0, sticky="w", pady=2)
         idf = ttk.Frame(top)
-        idf.grid(row=2, column=1, columnspan=3, sticky="w", padx=4)
+        idf.grid(row=2, column=1, columnspan=2, sticky="w", padx=4)
+        ttk.Button(top, text="dlm から読み込む", command=self._load_id_from_dlm).grid(row=2, column=3, padx=(4, 0))
         self.id_entry = ttk.Entry(idf, textvariable=self.id_var, width=22, show="•")
         self.id_entry.pack(side="left")
         ttk.Checkbutton(idf, text="表示", variable=self.show_id_var, command=self._toggle_id).pack(side="left", padx=(8, 0))
         ttk.Checkbutton(idf, text="この PC に保存 (data/dtcp_id.txt)", variable=self.remember_var).pack(side="left", padx=(8, 0))
-        ttk.Label(idf, text="(個体を特定する値。共有しない)").pack(side="left", padx=(12, 0))
+        ttk.Label(idf, text="(共有しない)").pack(side="left", padx=(12, 0))
 
         row(3, "出力先 (動画と録画情報 JSON を置く場所):", self.out_var, lambda: self._pick(self.out_var, "出力先 (動画を置く場所)"),
             ttk.Button(top, text="フォルダを開く", command=self._open_out))
@@ -269,6 +271,33 @@ class DecryptApp(tk.Tk):
         d = filedialog.askdirectory(title=title, initialdir=var.get() or str(Path.home()), mustexist=True)
         if d:
             var.set(d)
+
+    def _load_id_from_dlm(self) -> None:
+        """機器 ID を 00110022.dlm から取り込む。内蔵 HDD があればその sys1 から、無ければ (または見つからなければ) 選んでもらう。"""
+        internal = self.internal_var.get().strip()
+        path = None
+        if internal and os.path.isdir(internal):
+            path = dlm.find_sys1_dlm(internal)
+            if path:
+                self._log(f"内蔵 HDD の sys1 で {dlm.DLM_NAME} を見つけました: {path}")
+            else:
+                self._log(f"内蔵 HDD と同じディスクの sys1 が見つかりません (マウントされていない等)。{dlm.DLM_NAME} を選んでください")
+        if path is None:
+            found = dlm.candidate_dirs()
+            path = filedialog.askopenfilename(
+                title=f"{dlm.DLM_NAME} を選択 (内蔵 HDD の sys1 の直下にあります)",
+                initialdir=found[0] if found else (internal or str(Path.home())),
+                filetypes=[("dlm ファイル", "*.dlm"), ("すべてのファイル", "*")])
+            if not path:
+                return
+        try:
+            dtcp_id = dlm.read_dtcp_id(path, dlm.load_dlm_mng(self.scripts_var.get().strip() or None))
+        except dlm.DlmIdError as e:
+            self._log(f"機器 ID を読み込めませんでした: {e}")
+            messagebox.showerror("機器 ID", str(e))
+            return
+        self.id_var.set(dtcp_id.hex())
+        self._log(f"機器 ID を {path} から読み込みました (値は表示しません。「表示」で確認できます)")
 
     def _open_out(self) -> None:
         try:
