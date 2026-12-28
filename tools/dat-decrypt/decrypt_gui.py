@@ -389,6 +389,8 @@ class DecryptApp(tk.Tk):
         if s["files_ok"]:
             return "未出力"
         c = s.get("files_check") or {}
+        if c.get("status") == "no_dir" and c.get("rec_dir_exists") is False:
+            return "本体ファイルが無い (録画フォルダごと無い)"
         if c.get("status") in ("no_dir", "no_files"):
             return "本体ファイルが無い"
         if c.get("status") == "short":

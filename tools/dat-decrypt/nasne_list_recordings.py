@@ -190,7 +190,7 @@ def side_files(db_root: str, prefix: str, rec_path: str, names: list[str], want)
     return {"size": want, "files": files, "size_matches": bool(files) and total == want}
 
 
-def check_files(size: int | None, found: list[tuple[str, int]] | None, stream_dir: str) -> dict:
+def check_files(size: int | None, found: list[tuple[str, int]] | None, stream_dir: str, rec_dir: str = "") -> dict:
     """本体ファイルの実在と、DB の記録 (``st_c_size``) との突き合わせ。
 
     status: ok / no_dir (画質のフォルダが無い) / no_files (フォルダはあるが NNN.dat が無い) /
@@ -201,7 +201,7 @@ def check_files(size: int | None, found: list[tuple[str, int]] | None, stream_di
     expected = -(-size // SPLIT_SIZE) if size else None
     have = {int(n[:3]) for n in names}
     out = {"total": total, "expected_files": expected, "missing_numbers": [], "extra_names": [], "other_files": [],
-           "other_dirs": []}
+           "other_dirs": [], "rec_dir_exists": os.path.isdir(rec_dir) if rec_dir else None}
     if found is None:
         out["status"] = "no_dir"
     elif not found:
@@ -260,7 +260,7 @@ def build_streams(db_root: str, prefix: str, sc: dict, rec_path: str) -> list[di
             "files": files,
             "files_total_size": total,
             "files_ok": bool(files) and total == size,
-            "files_check": check_files(size, found, stream_dir),
+            "files_check": check_files(size, found, stream_dir, os.path.join(db_root, rec_path)),
             "packets_192": total // 192 if total % 192 == 0 else None,
         })
     return streams
@@ -279,6 +279,9 @@ def describe_stream(stream: dict, rec_path: str = "") -> str:
     st = c.get("status")
     if st == "ok":
         return f"{label}: 本体ファイルは DB の記録と一致している"
+    if st == "no_dir" and c.get("rec_dir_exists") is False:
+        return (f"{label}: 録画のフォルダ ({rec_path or '…'}/) ごとディスクに無い。DB の索引にだけ録画が残っていて、本体は無い "
+                "(削除の残骸。ディスクの故障や、公式 FW が本体だけを消した場合などに起きる)")
     if st == "no_dir":
         return f"{label}: 本体のフォルダ ({folder}) がディスクに無い。DB には載っているが、本体のファイルが無い"
     if st == "no_files":
@@ -538,7 +541,17 @@ def diagnose_text(result: dict, show_title: bool = False) -> str:
         lines.append(f"(正常に終わっていない録画 {result['hidden_incomplete']} 件は、この集計に含まない。--all で含める)")
     for d in result.get("disks", []):
         lines.append(f"ディスク {d['storage']}: バケット {len(d['buckets'])} 個、DB を読めなかった箇所 {len(d['warnings'])} 件")
-    for i, r in enumerate(bad, 1):
+    if bad:
+        gone = [r for r in bad if any((s["files_check"] or {}).get("rec_dir_exists") is False for s in r["resources"])]
+        by_bucket: dict[str, int] = {}
+        for r in bad:
+            by_bucket[r["rec_path"].split("/")[0]] = by_bucket.get(r["rec_path"].split("/")[0], 0) + 1
+        dates = sorted((r["date"] or "")[:10] for r in bad if r["date"])
+        lines.append(f"合わない {len(bad)} 件のうち、録画のフォルダ (rec_path) ごと無い: {len(gone)} 件")
+        lines.append("バケットごとの件数: " + ", ".join(f"{k}: {v}" for k, v in sorted(by_bucket.items())))
+        if dates:
+            lines.append(f"録画の日付の範囲: {dates[0]} 〜 {dates[-1]}")
+    for i, r in enumerate(sorted(bad, key=lambda r: r["rec_path"]), 1):
         rec = r["recording"]
         head = (f"[{i}] ディスク {r['disk']} / rec_path {r['rec_path']} / 開始 {(r['date'] or '')[:16].replace('T', ' ')} / "
                 f"長さ {r['duration']} / 結果 {rec['result']}・{rec['state']} / DB の出どころ {r['sources'].get('used')}")
