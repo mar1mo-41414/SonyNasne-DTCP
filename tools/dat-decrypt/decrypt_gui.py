@@ -140,7 +140,7 @@ class DecryptApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("nasne 録画復号ツール (HDD → PC)")
-        self.geometry("1020x760")
+        self.geometry("1120x760")
         self.settings = load_settings()
         self.config_rescue = rescue.resolve_config(out_dir=self.settings.get("out_dir") or str(ex.DEFAULT_OUT))
         self.events: queue.Queue = queue.Queue()
@@ -185,7 +185,7 @@ class DecryptApp(tk.Tk):
         row(0, "内蔵 HDD (データ区画のマウント先):", self.internal_var, lambda: self._pick(self.internal_var, "内蔵 HDD のマウント先"), auto)
         row(1, "外付け HDD/SSD (マウント先):", self.external_var, lambda: self._pick(self.external_var, "外付けのマウント先"))
 
-        ttk.Label(top, text="DTCP 機器 ID (16 進 10 桁):").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(top, text="DTCP 機器 ID (基板裏面の DTCP シール、16 進 10 桁):").grid(row=2, column=0, sticky="w", pady=2)
         idf = ttk.Frame(top)
         idf.grid(row=2, column=1, columnspan=2, sticky="w", padx=4)
         ttk.Button(top, text="dlm から読み込む", command=self._load_id_from_dlm).grid(row=2, column=3, padx=(4, 0))

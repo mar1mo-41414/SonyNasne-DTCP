@@ -32,7 +32,7 @@ E2 は、録画時の CW を新規セッションへ渡して mode 6 (AES_CBC_DE
 
 ### 2.1 鍵ベース G (16 バイト)
 
-入力は DTCP 機器 ID `ID[0..4]` (5 バイト。基板裏面の `DTCP` シールの値と同じ。SPI の INF2 セグメント本体 +0x60 の先頭 5 バイトでもある)。
+入力は DTCP 機器 ID `ID[0..4]` (5 バイト。基板裏面の `DTCP` シールの値と同じ。SPI の INF2 セグメント本体 +0x60 の先頭 5 バイトでもある。シールの場所は [tools/dat-decrypt/README.md](../tools/dat-decrypt/README.md#dtcp-機器-id-のシールの場所))。
 
 1. `x[i] = ID[i] XOR T1[i]` (i = 0..4)。T1 は dtvtuner 内の 16 バイトの固定表 (VA `0x840d70`)。
 2. `G = MD5(x)` (入力 5 バイト、出力 16 バイト)。
