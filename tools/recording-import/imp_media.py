@@ -23,7 +23,7 @@ from imp_target import Cancelled       # noqa: E402,F401  (中止の例外は 1 
 
 SPLIT_SIZE = 0x7FFFFF80                # 本体 1 ファイルの大きさ (2GiB − 128B)。これを超えると 001.dat に続く (docs/58 §2.2・docs/62 §15)
 SPLIT_PACKETS = SPLIT_SIZE // 192      # 1 ファイルのパケット数 (11,184,810)
-MAX_FILES = 2                          # 実機の分割録画で確かめたのは 2 ファイル (合計 4GiB 未満)。999 の大きさ欄が 32 ビットに収まる範囲に限る
+MAX_FILES = (1296 - 0x20) // 4         # 1 画質の本体のファイル数の上限 (999 に書けるパケット数の欄の数。316 本 = 約 630GiB)
 MUX_MOBILE = 2_400_000
 MUX_DR_MAX = 12_000_000
 MUX_DR_MIN = 3_000_000                 # これより低いと画質が実用にならないので、長すぎる動画は断る
@@ -123,11 +123,11 @@ def body_limit():
 
 
 def dr_plan(duration):
-    """DR の muxrate と映像ビットレート。本体が上限 (約 4GiB) を超えない範囲で、12Mbps から必要なだけ下げる。"""
+    """DR の muxrate と映像ビットレート。本体が上限を超えない範囲で、12Mbps から必要なだけ下げる (通常は下げない)。"""
     limit = body_limit() * 0.99 * 8 * 188 / 192 / duration           # 本体が上限を超えない muxrate の上限
     mux = int(min(MUX_DR_MAX, limit) // 100_000 * 100_000)
     if mux < MUX_DR_MIN:
-        raise MediaError(f"動画が長すぎます (約 {int(max_duration() // 60)} 分まで。録画 1 本の本体は約 4GiB までです)")
+        raise MediaError(f"動画が長すぎます (約 {int(max_duration() // 60)} 分まで)")
     return dict(mux=mux, vbr=int(mux * 0.80), vmax=int(mux * 0.90), audio=AUDIO_DR)
 
 
@@ -231,7 +231,7 @@ def write_body(ts_path, disk_dir, muxrate, dtcp_id, out_dir, progress=None, canc
         raise MediaError("TS の大きさが 188 バイトの倍数ではない")
     n = size // 188
     if n * 192 > body_limit():
-        raise MediaError("録画の本体が上限 (約 4GiB) を超えます")
+        raise MediaError("録画の本体が、ファイル数の上限を超えます")
     base = dd.base_key(dtcp_id)
     delta = 27_000_000 * 188 * 8 / muxrate
     os.makedirs(out_dir, exist_ok=True)
@@ -296,13 +296,14 @@ def write_body(ts_path, disk_dir, muxrate, dtcp_id, out_dir, progress=None, canc
 
 
 def make_999(parts, out_path):
-    """本体と同じ場所の ``999`` (1296 バイト、平文)。+0x00 = 本体の総バイト数 (u32)、+0x08 = ファイルの数、
-    +0x20 から、ファイルごとのパケット数 (u32)。実機の 2 ファイル録画 (総計 3.1GB) と、1 ファイルの録画で確かめた形 (docs/62 §15)。"""
+    """本体と同じ場所の ``999`` (1296 バイト、平文)。+0x00 = 本体の総バイト数、+0x08 = ファイルの数、
+    +0x20 から、ファイルごとのパケット数 (u32)。実機の 2 ファイル録画 (総計 3.1GB) と、1 ファイルの録画で確かめた形 (docs/62 §15)。
+    総バイト数は 8 バイト (リトルエンディアン) で書く。4GiB 未満では上位 4 バイトが 0 で、実録画の 32 ビットの値と同じ並びになる。"""
     files = parts["files"]
-    if len(files) > (1296 - 0x20) // 4 or parts["size"] >= 1 << 32:
+    if len(files) > MAX_FILES:
         raise MediaError("999 に書けない大きさの録画です")
     buf = bytearray(1296)
-    struct.pack_into("<I", buf, 0, parts["size"])
+    struct.pack_into("<Q", buf, 0, parts["size"])
     struct.pack_into("<I", buf, 8, len(files))
     for i, fl in enumerate(files):
         struct.pack_into("<I", buf, 0x20 + 4 * i, fl["packets"])

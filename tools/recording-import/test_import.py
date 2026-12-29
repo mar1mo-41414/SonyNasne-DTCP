@@ -95,7 +95,11 @@ class TestPure(Base):
 
     def test_dr_plan_lowers_bitrate_for_long_videos(self):
         self.assertEqual(imp_media.dr_plan(600)["mux"], 12_000_000)
-        self.assertEqual(imp_media.dr_plan(40 * 60)["mux"], 12_000_000)       # 2 ファイル (約 4GiB) までは 12Mbps のまま
+        self.assertEqual(imp_media.dr_plan(3 * 3600)["mux"], 12_000_000)      # 数時間の動画も 12Mbps のまま (本体は複数ファイル)
+        saved = imp_media.MAX_FILES
+        imp_media.MAX_FILES = 2                                                  # 本体を 2 ファイルまでに絞った場合
+        self.addCleanup(setattr, imp_media, "MAX_FILES", saved)
+        self.assertEqual(imp_media.dr_plan(40 * 60)["mux"], 12_000_000)
         mux = imp_media.dr_plan(60 * 60)["mux"]
         self.assertLess(mux, 12_000_000)
         self.assertLessEqual(mux / 8 * 3600 * 192 / 188, imp_media.body_limit())
@@ -206,7 +210,8 @@ class TestSplitBody(Base):
         with open(p999, "rb") as f:
             d = f.read()
         self.assertEqual(len(d), 1296)
-        self.assertEqual(struct.unpack_from("<III", d, 0), (n * 192, 0, 3))
+        self.assertEqual(struct.unpack_from("<QI", d, 0)[0], n * 192)
+        self.assertEqual(struct.unpack_from("<II", d, 8)[0], 3)
         self.assertEqual(struct.unpack_from("<III", d, 0x20), (30000, 30000, 10000))
 
     def test_limit(self):
@@ -451,6 +456,9 @@ class TestEndToEnd(Base):
         t = self.hdd()
         j = self.job()
         j.info.duration = 4 * 3600
+        saved = imp_media.MAX_FILES
+        imp_media.MAX_FILES = 2
+        self.addCleanup(setattr, imp_media, "MAX_FILES", saved)
         with self.assertRaises(imp_media.MediaError):
             imp_run.run(t, [j], self.opts(), log=lambda s: None)
         self.assertEqual(imp_db.BucketDb.load(t, MOD).entries(), [])
