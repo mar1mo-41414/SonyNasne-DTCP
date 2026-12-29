@@ -1,6 +1,6 @@
 # 39. torne PlayStation®Vita 版 (PCSC00025) の静的調査 — iOS 版との通信・資格情報経路の比較
 
-PS Vita 版 torne (タイトル ID `PCSC00025`) のコピー済みストレージを静的に調査し、torne mobile (iOS 版、[21](21_torne_mobile_ipa_static_analysis.md) / [33](33_torne_credentials_provisioning.md)–[36](36_torne_cxml_disk_format.md)) との比較を行った記録 (2026-11-16 実施)。対象は marnux 上のコピー (`~/ダウンロード/VitaStorage/`) のみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない (特に `ur0/dtcp/` は棚卸しレベルに留めた)。
+PS Vita 版 torne (タイトル ID `PCSC00025`) のコピー済みストレージを静的に調査し、torne mobile (iOS 版、[21](21_torne_mobile_ipa_static_analysis.md) / [33](33_torne_credentials_provisioning.md)–[36](36_torne_cxml_disk_format.md)) との比較を行った記録 (2026-11-16 実施)。対象は 自宅サーバ上のコピー (`~/ダウンロード/VitaStorage/`) のみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない (特に `ur0/dtcp/` は棚卸しレベルに留めた)。
 
 **現在の到達点**: 本コピーは **PFS 暗号化されたままの raw コピー**であり、アプリ本体 (eboot.bin) を含むペイロードは全て暗号化されていて文字列・シンボル解析は不可能だった (SELF か ELF かの判定自体ができない)。そのため nasne WebAPI のエンドポイント単位の突き合わせは本コピーでは**未確定**である。一方、平文で読める範囲 (param.sfo、LiveArea 定義、ディレクトリ構造、ファイル名) からは、(1) リソース・DB の命名が iOS 版の「PVR」プラットフォームと同系であること、(2) Telepathy 永続ストレージが iOS 版と同型に存在すること、(3) **資格情報の置き場所が iOS 版と構造的に異なる**こと — iOS 版のようなアプリ単位の暗号化資産ファイル (`PvrAssetData.cxml`) は存在せず、代わりにシステム領域 `ur0:/dtcp/param_tbl.enc` (368 バイト、OpenSSL の Salted 形式) がタイトルのサンドボックス外に存在すること — が分かった。
 

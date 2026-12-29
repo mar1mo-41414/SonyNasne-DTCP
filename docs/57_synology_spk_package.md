@@ -242,7 +242,7 @@
   子プロセス環境、`bin/pydtcpip` ラッパー) で `LD_LIBRARY_PATH`
   に同梱 `python/lib` を設定して解決する。
 
-- 実機投入時の不具合と修正 (2026-12-14): DS216j (DSM 7.2.2) の
+- 実機投入時の不具合と修正 (2026-12-14): ARM 系の Synology 機 (DSM 7.2.2) の
   手動インストールで「プラットフォームではサポートされていません」
   となった。原因は `build_spk.py` を直接実行した再ビルドで INFO の
   `arch` が汎用名 `armv7` のまま出力されたこと (プラットフォーム
@@ -251,7 +251,7 @@
   汎用名のみ受け付ける。armv7 の列挙は spksrc
   `toolchain/syno-armv7-7.1/Makefile` の `TC_ARCH` と一致を確認:
   `alpine alpine4k armada370 armada375 armada38x armadaxp monaco`
-  (DS216j の Armada 385 は armada38x)。修正後の完全版 `.spk` は
+  (Armada 385 搭載機は armada38x)。修正後の完全版 `.spk` は
   27,811,840 バイト (26.5 MiB)、SHA-256
   `0dd34179e3787cbd35760d1d09170a008a03d0a3146797b0ef2f0c6a2e24d464`、
   `package.tgz` 内 5,574 エントリ、テスト 13 件合格。
@@ -273,14 +273,14 @@
 
 ## 10. v0.5.2: homes サブフォルダ空欄とアンインストール残留の修正 (2026-12-14)
 
-実機 (DS216j) で確認された2件の原因と修正。
+実機 (ARM 系の Synology 機) で確認された2件の原因と修正。
 
 ### homes 初期値でサブフォルダが空になる
 
 - 症状: ユーザーホームサービス有効化後の再インストールで、wizard の
   保存先共有フォルダ初期値は `homes` になったが、サブフォルダ欄が空で
   保存先が `/volume2/homes` 直下になった。
-- 原因の確定: wizard 説明文には「初期値は homes/markun」と表示されて
+- 原因の確定: wizard 説明文には「初期値は homes/<ユーザー名>」と表示されて
   いた。説明文とサブフォルダ初期値は同じ `home_user` 変数
   (`SYNOPKG_USERNAME` + `/volume*/homes/<ユーザー名>` の存在確認) から
   生成されるため、ユーザー名取得と homes 検出は成功していた。
@@ -342,7 +342,7 @@
 
 ## 11. v0.5.3: アンインストール削除の二重化 (2026-12-15)
 
-v0.5.2 を DS216j でアンインストール→再インストールしても
+v0.5.2 を実機でアンインストール→再インストールしても
 設定・資格情報・ログが残った。v0.5.2 の削除は postuninst のみで、
 `find "${PKG_VAR}/" -mindepth 1 -delete` に依存していた。
 postuninst 時点では `/var/packages/<pkg>/var` の symlink や

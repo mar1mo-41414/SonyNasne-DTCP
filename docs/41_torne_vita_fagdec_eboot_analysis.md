@@ -1,6 +1,6 @@
 # 41. torne PlayStation®Vita 版 (PCSC00025) の FAGDec 復号済み eboot 解析 — WebAPI 定義テーブル全読とシステム DTCP スタックの確定
 
-[39](39_torne_vita_static_analysis.md)・[40](40_torne_vita_pfs_decrypted_analysis.md) の続き。あちらでは eboot.bin の SELF 層が暗号化されたままで strings / シンボル解析ができず、nasne WebAPI のエンドポイント単位の突き合わせが未了だった。本人が FAGDec で SELF 復号した ELF を marnux `~/ダウンロード/torneMobileBackup/Vita_App02/` に用意したので、それを本解析した記録 (2026-11-16 実施)。対象は marnux 上のファイルのみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない (`ur0/dtcp/` はハッシュ比較のみ)。
+[39](39_torne_vita_static_analysis.md)・[40](40_torne_vita_pfs_decrypted_analysis.md) の続き。あちらでは eboot.bin の SELF 層が暗号化されたままで strings / シンボル解析ができず、nasne WebAPI のエンドポイント単位の突き合わせが未了だった。本人が FAGDec で SELF 復号した ELF を 自宅サーバ `~/ダウンロード/torneMobileBackup/Vita_App02/` に用意したので、それを本解析した記録 (2026-11-16 実施)。対象は 自宅サーバ上のファイルのみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない (`ur0/dtcp/` はハッシュ比較のみ)。
 
 **現在の到達点**:
 
@@ -14,7 +14,7 @@
 
 ### 1.1 Vita_App02 の構成
 
-marnux `~/ダウンロード/torneMobileBackup/Vita_App02/` の内容 (事実):
+自宅サーバ `~/ダウンロード/torneMobileBackup/Vita_App02/` の内容 (事実):
 
 - `ux0/FAGDec/app/PCSC00025/` と `ux0/FAGDec/patch/PCSC00025/`: FAGDec の出力一式 (復号済み ELF、`.sha256`、`.temp`、`self_auth.bin` 144 バイト、`sce_module/` のシステムランタイム ELF)。
 - `ur0/dtcp/param_tbl.enc` (368 バイト)。

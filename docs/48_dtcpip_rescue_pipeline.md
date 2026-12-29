@@ -73,13 +73,13 @@ cd out && sha256sum -c SHA256SUMS.txt
 ```
 
 資格情報の絶対パスは次の 1 箇所だけである:
-`/home/markun/GitTmp/myClaude/SonyNasne-DTCP.work/2026-11-17-dtcpip-rescue/data/credentials.env`
+`<作業ルート>/SonyNasne-DTCP.work/2026-11-17-dtcpip-rescue/data/credentials.env`
 
 ## 4. 検証 (2026-11-17、資格情報未配置の状態で実施。事実)
 
 ### 4.1 列挙 (実機)
 
-- SSDP 発見で実機 1 台が検出され、プロファイル `sie_nasne` が自動一致した (description の location は `http://192.168.11.129:58888/`)。
+- SSDP 発見で実機 1 台が検出され、プロファイル `sie_nasne` が自動一致した (description の location は `http://192.168.x.x:58888/`)。
 - ユニークな録画は **5 件**。全件に `av:COGCount` が付き (値 9〜10)、original res の cleartextSize 合計は **10,334,390,016 バイト (約 10.3 GB)**。出力先ファイルシステムの空きは約 1.3 TB で、容量は十分である。
 - 列挙結果 JSON は作業領域の `out/listings/` に保存した (録画タイトル等を含むため、docs/37 の先例に倣い本書には転記しない)。
 

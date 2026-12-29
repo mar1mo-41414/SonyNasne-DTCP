@@ -4,7 +4,7 @@
 
 ## 1. 対象コピーと同一性
 
-- 所在: marnux `~/ダウンロード/torneMobileBackup/Vita_App02/ux0/umass/98D0C1F1…C72.img` (ファイル名は 16 進 32 文字、[39](39_torne_vita_static_analysis.md) と同じ名前)。
+- 所在: 自宅サーバ `~/ダウンロード/torneMobileBackup/Vita_App02/ux0/umass/98D0C1F1…C72.img` (ファイル名は 16 進 32 文字、[39](39_torne_vita_static_analysis.md) と同じ名前)。
 - サイズ: 4,294,967,296 バイト (ちょうど 4 GiB、[39](39_torne_vita_static_analysis.md) と同一)。
 - SHA-256: `6eeb84ce35f37a31ababc9d1aaa6e8d57e4ec7dcffcd2e0ece4c4dfef0051491`。
 - 同日午前にコピーされた VitaStorage 側の同名イメージ (SHA-256 `a9e38dd4…`) とはハッシュが異なり、VitaStorage 側は [39](39_torne_vita_static_analysis.md) と同じく空ディレクトリのみだった。つまり今回の Vita_App02 側コピーが書き出し後の状態であり、コンテナは書き出しによって更新されることがハッシュ差分でも確認できた。

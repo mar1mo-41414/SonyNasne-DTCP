@@ -9,7 +9,7 @@ docs/21 で torne mobile (iOS) の PvrBgApp フレームワークに Sony の DT
 ## 1. 対象と方法
 
 - 対象: docs/21 と同じ復号済み IPA (torne mobile v1.50) の `PvrBgApp` フレームワークバイナリ (arm64 Mach-O) と、本体 `torneplus`。実機 (nasne) への接触、アプリの実行、ネットワーク接続は一切行っていない。
-- 方法: marnux 上で llvm-objdump / llvm-nm による逆アセンブルと radare2 の相互参照 (axt) を使い、公開鍵管理 API から DEWEY 内部へ呼び出し経路を静的に辿った。PvrBgApp は file offset = 仮想アドレス (__TEXT 基準 0)、torneplus は PIE (基準 0x100000000) として表記する。
+- 方法: 自宅サーバ上で llvm-objdump / llvm-nm による逆アセンブルと radare2 の相互参照 (axt) を使い、公開鍵管理 API から DEWEY 内部へ呼び出し経路を静的に辿った。PvrBgApp は file offset = 仮想アドレス (__TEXT 基準 0)、torneplus は PIE (基準 0x100000000) として表記する。
 - 本書で「事実」とするのは逆アセンブルで直接確認できたものだけとし、意味づけは「解釈」と明記する。
 
 ## 2. 初期化経路 — アプリから資格情報は渡されない (事実)
@@ -135,4 +135,4 @@ docs/21 で「高エントロピーで平文 SQLite ではない」と観測し�
 
 ## 13. 作業素材
 
-- 解析作業領域は marnux 上の `SonyNasne-DTCP.work/2026-11-14-torne-ipa/` (docs/21 の作業領域と同一)。文字列ダンプ (`strings/`) と radare2 の相互参照出力が置かれている。
+- 解析作業領域は 自宅サーバ上の `SonyNasne-DTCP.work/2026-11-14-torne-ipa/` (docs/21 の作業領域と同一)。文字列ダンプ (`strings/`) と radare2 の相互参照出力が置かれている。

@@ -1,6 +1,6 @@
 # torne Android 版 (公式 APK) の静的調査
 
-**対象**: torne® mobile バージョン 1.50 の Android 版。APKPure で配布されている XAPK を本人が marnux `~/ダウンロード/torneMobileBackup/Android/` に配置したものを対象に、ファイルのみを静的解析した (2026-11-16 実施)。実機 (nasne / Android 端末) には接続していない。
+**対象**: torne® mobile バージョン 1.50 の Android 版。APKPure で配布されている XAPK を本人が 自宅サーバ `~/ダウンロード/torneMobileBackup/Android/` に配置したものを対象に、ファイルのみを静的解析した (2026-11-16 実施)。実機 (nasne / Android 端末) には接続していない。
 
 **現在の到達点**: Android 版は iOS 版 ([21](21_torne_mobile_ipa_static_analysis.md)) とほぼ同型の構成だった — nasne WebAPI のパス文字列 63 件 (iOS の 62 件と共通 60 件、Android のみ chEpg 群 3 件、iOS のみ 2 件)、DTCP-IP スタックはアプリ内蔵の **DEWEY が libPvrBgApp.so に存在** (Vita のシステムライブラリ型ではない)、資格情報プロビジョニングも `PvrAssetData.cxml` + GAE の系譜で、レシート交換に相当する入力が App Store から Google Play Billing に置き換わっている (opAndroidPurchases)。一方で AVBase 側は AKE 実装を持たず、Vita 版アプリ層と同名のラッパ (LoadDtcpIpUtility 等) のみを持つ、という iOS と Vita の中間的な形も見えた。
 

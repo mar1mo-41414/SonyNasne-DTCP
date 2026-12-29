@@ -1,12 +1,12 @@
 # 40. torne PlayStation®Vita 版 (PCSC00025) の PFS 復号済みコピー解析 — リソース平文化と残る SELF 暗号化
 
-[39](39_torne_vita_static_analysis.md) の続き。あちらで対象とした raw コピー (PFS 暗号化のまま) に対し、本人が PFS 層を通したコピーを marnux `~/ダウンロード/torneMobileBackup/Vita_App/` に用意したので、その内容を確認し、平文で読める範囲を本解析した記録 (2026-11-16 実施)。対象は marnux 上のファイルのみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない。
+[39](39_torne_vita_static_analysis.md) の続き。あちらで対象とした raw コピー (PFS 暗号化のまま) に対し、本人が PFS 層を通したコピーを 自宅サーバ `~/ダウンロード/torneMobileBackup/Vita_App/` に用意したので、その内容を確認し、平文で読める範囲を本解析した記録 (2026-11-16 実施)。対象は 自宅サーバ上のファイルのみで、実機 (nasne / Vita 本体) には触っていない。資格情報については入手経路の調査のみで、鍵素材そのものの抽出・復号・導出は行っていない。
 
 **現在の到達点**: 本コピーは **PFS 層は復号されているが、実行ファイルの SELF 層は暗号化されたまま**である。リソース類 (Pvr*.cxml、channelList.bin、param.sfo、LiveArea 定義) は全て平文で読めるようになり、UI 文字列から Vita 版の機能構成と、DTCP-IP アクティベーションや SEN アカウント登録といった資格情報まわりの**経路の手がかり**が得られた。一方 eboot.bin / eboot2.bin は SELF コンテナのままでセグメントが暗号化されており (全域エントロピー 8.00)、strings / シンボル解析は依然として不可能である。したがって [21](21_torne_mobile_ipa_static_analysis.md) の nasne WebAPI 62 エンドポイントとの **API 単位の突き合わせは本コピーでも未了**であり、実施には SELF 復号済み (ELF 化された) eboot の調達が前提になる。また本コピーは**ベースアプリ v1.00 のみ**で、パッチ v2.02 を含まない (実効バージョン 2.02 の姿は未解析)。
 
 ## 1. 対象と同定
 
-- 配置: marnux `~/ダウンロード/torneMobileBackup/Vita_App/`。構成はアプリ本体のファイル一式のみで、[39](39_torne_vita_static_analysis.md) §1.1 のベースアプリ (`ux0/app/PCSC00025/`) に対応する。パッチ (`ux0/patch/PCSC00025/`) 側のファイル (実効 2.02 の eboot、`TelepathyDeviceConfig.bin`、`initialContent.db`、`NicoJkResource.cxml` 等) は含まれない。
+- 配置: 自宅サーバ `~/ダウンロード/torneMobileBackup/Vita_App/`。構成はアプリ本体のファイル一式のみで、[39](39_torne_vita_static_analysis.md) §1.1 のベースアプリ (`ux0/app/PCSC00025/`) に対応する。パッチ (`ux0/patch/PCSC00025/`) 側のファイル (実効 2.02 の eboot、`TelepathyDeviceConfig.bin`、`initialContent.db`、`NicoJkResource.cxml` 等) は含まれない。
 - バージョン (param.sfo の実読、事実): TITLE = torne™ PlayStation®Vita、TITLE_ID = PCSC00025、APP_VER = **01.00**、VERSION = 01.00、CATEGORY = `gdc`、CONTENT_ID = `JA0003-PCSC00025_00-TORNEVITA0000000`、PSP2_DISP_VER = 02.020、PUBTOOLINFO = `c_date=20121207,has_bg=1,sdk_ver=02000000`。[39](39_torne_vita_static_analysis.md) のベースアプリ側の記録と一致する。`version.txt` の内容は `Ver.1.00.2012120513`。
 - 主要ファイル (サイズは [39](39_torne_vita_static_analysis.md) の raw コピーと一致するが、PFS 層が剥がれたため SHA-256 は全て異なる):
 

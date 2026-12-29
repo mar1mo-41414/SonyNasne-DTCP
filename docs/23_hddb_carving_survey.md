@@ -1,6 +1,6 @@
 # HDD-B 実ディスクのカービング調査 (削除済み録画の dinode 残存と回収)
 
-実施: 2026-11-14 夜 (JST)。対象: marnux に USB 接続された HDD-B 実ディスク。
+実施: 2026-11-14 夜 (JST)。対象: 自宅サーバに USB 接続された HDD-B 実ディスク。
 方法: マウントせず、`xfs_db -r` と O_RDONLY の raw 読みのみ。
 
 要約: 2026-11-13 の NV リセットで再登録・初期化された HDD-B の p3 (XFS) について、
@@ -10,21 +10,21 @@
 dinode 健在な 1 MB 以上の削除済みファイル 15 件 (計 3,423,186,408 バイト) を同定し、
 全 extent が現在の空き領域内に収まる (再割当てされていない) ことを bno btree の
 直接パースで照合した。本人の指示により、根拠の揃った 2 タイトルと `.hai` 2 件を
-抽出して marnux に保存した (計 33 ファイル、約 1.5 GB、SHA-256 記録つき)。
+抽出して 自宅サーバに保存した (計 33 ファイル、約 1.5 GB、SHA-256 記録つき)。
 回収した `.dat` は暗号化されたままである。復号は本線 (オラクル方式) の課題であり、
 本調査の範囲外。
 
 ## 1. 対象同定と安全措置 (実施した実績)
 
-- ディスク: `/dev/sde`、TOSHIBA MQ01ABD050、シリアル `874TPAANT` (lsblk で確認)、
+- ディスク: `/dev/sde`、TOSHIBA 2.5 インチ HDD (型番・シリアル番号は省略、lsblk で確認)、
   容量 500,107,862,016 バイト。記録と一致。
 - パーティション: p1 256M ext3 / p2 1G ext3 / p3 498,764,636,160 バイト XFS。
   記録と一致。
-- **`blockdev --setro` は実施できなかった** (事実): marnux の sudo は SSH 越しでは
+- **`blockdev --setro` は実施できなかった** (事実): 自宅サーバの sudo は SSH 越しでは
   パスワード必須で対話入力ができず、直接実行は EPERM (CAP_SYS_ADMIN 不足)。
   カーネルの ro フラグ読み戻しは 0 (未設定)。
 - 接続直後、デスクトップ環境 (GNOME) が sde1/sde2 を RW で自動マウントした
-  (`/media/markun/sys11`、`/media/markun/sys2`)。これは本人のデスクトップ操作に
+  (`/media/<ユーザー名>/sys11`、`/media/<ユーザー名>/sys2`)。これは本人のデスクトップ操作に
   伴うもので、ext3 ジャーナル再生が p1/p2 (システム領域) で発生した可能性は
   否定できない。両者は調査開始前に `udisksctl unmount` で解除した。
   **p3 は一度もマウントしていない。**
@@ -203,7 +203,7 @@ raw 読みで抽出したところ、2026-11-11 に FS 経由でコピーされ�
 
 ## 7. 回収・保存したもの (本人の指示による)
 
-保存先: marnux
+保存先: 自宅サーバ
 `~/GitTmp/myClaude/SonyNasne-TryDebian.work/2026-11-14-hddb-carve/recovered/`
 (`MANIFEST.json` と `SHA256SUMS.txt` を同梱)。33 ファイル、約 1.5 GB。
 全ファイルについて「extent から読んだバイト数 ≥ dinode サイズ」を
@@ -257,7 +257,7 @@ raw 読みで抽出したところ、2026-11-11 に FS 経由でコピーされ�
 
 ## 付記: 再現用スクリプトと中間成果物
 
-marnux `~/GitTmp/myClaude/SonyNasne-TryDebian.work/2026-11-14-hddb-carve/` に
+自宅サーバ `~/GitTmp/myClaude/SonyNasne-TryDebian.work/2026-11-14-hddb-carve/` に
 スクリプト一式 (`census.py`、`sweep.py`、`scan_chunks.py`、
 `recover_map.py`、`verify.py`、`zerocensus.py`、`extract.py`、
 `extract999.py`、`extract_save.py`) と JSON 成果物 (`census.json`、
