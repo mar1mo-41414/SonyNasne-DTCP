@@ -7,7 +7,7 @@
 登録先は次のどちらか。
 
 - **sshd を入れた nasne** (公式 FW に dropbear などの sshd を入れたもの)。ssh で読み書きし、DB の反映に本体を再起動する (約 30 秒)。
-- **PC にマウントした nasne の内蔵 HDD** (データ区画 = XFS)。直接書き込む。再起動は不要で、HDD を本体に戻せば反映される。
+- **PC にマウントした nasne の内蔵 HDD** (データ区画 = XFS)。直接書き込む。再起動は不要で、HDD を本体に戻せば反映される。XFS は root の所有なので、**管理者権限で実行する** (コマンドラインなら `sudo python3 tools/recording-import/imp_run.py --hdd …`。GUI も root で起動する)。読み取り専用でマウントしたままでは書けない。
 
 仕組みと検証は [docs/62](../../docs/62_arbitrary_video_recording_import.md) (§11 登録、§12 索引、§13 音声、§14 サムネイル、§15 このアプリ)。
 
