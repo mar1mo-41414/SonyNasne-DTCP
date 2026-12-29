@@ -21,7 +21,9 @@ import ts_stream                       # noqa: E402
 import nasne_dat_decrypt as dd         # noqa: E402
 from imp_target import Cancelled       # noqa: E402,F401  (中止の例外は 1 つにそろえる)
 
-SPLIT_SIZE = 0x7FFFFF80                # 本体 1 ファイルの最大 (これを超えると 001.dat に分かれる。分割は未対応 → ビットレートを下げて収める)
+SPLIT_SIZE = 0x7FFFFF80                # 本体 1 ファイルの大きさ (2GiB − 128B)。これを超えると 001.dat に続く (docs/58 §2.2・docs/62 §15)
+SPLIT_PACKETS = SPLIT_SIZE // 192      # 1 ファイルのパケット数 (11,184,810)
+MAX_FILES = 2                          # 実機の分割録画で確かめたのは 2 ファイル (合計 4GiB 未満)。999 の大きさ欄が 32 ビットに収まる範囲に限る
 MUX_MOBILE = 2_400_000
 MUX_DR_MAX = 12_000_000
 MUX_DR_MIN = 3_000_000                 # これより低いと画質が実用にならないので、長すぎる動画は断る
@@ -115,17 +117,22 @@ def fit(dar, box_w, box_h, sar):
     return min(box_w, _even(w_disp / sar)), min(box_h, _even(h_disp))
 
 
+def body_limit():
+    """録画 1 画質の本体の大きさの上限 (バイト)。"""
+    return MAX_FILES * SPLIT_PACKETS * 192
+
+
 def dr_plan(duration):
-    """DR の muxrate と映像ビットレート。本体は 1 ファイル (約 2GiB) に収める。収まらないほど長ければ MediaError。"""
-    limit = SPLIT_SIZE * 0.99 * 8 * 188 / 192 / duration           # 本体が 2GiB を超えない muxrate の上限
+    """DR の muxrate と映像ビットレート。本体が上限 (約 4GiB) を超えない範囲で、12Mbps から必要なだけ下げる。"""
+    limit = body_limit() * 0.99 * 8 * 188 / 192 / duration           # 本体が上限を超えない muxrate の上限
     mux = int(min(MUX_DR_MAX, limit) // 100_000 * 100_000)
     if mux < MUX_DR_MIN:
-        raise MediaError(f"動画が長すぎます (約 {int(max_duration() // 60)} 分まで。2GiB を超える録画は未対応です)")
+        raise MediaError(f"動画が長すぎます (約 {int(max_duration() // 60)} 分まで。録画 1 本の本体は約 4GiB までです)")
     return dict(mux=mux, vbr=int(mux * 0.80), vmax=int(mux * 0.90), audio=AUDIO_DR)
 
 
 def max_duration():
-    return SPLIT_SIZE * 0.99 * 8 * 188 / 192 / MUX_DR_MIN
+    return body_limit() * 0.99 * 8 * 188 / 192 / MUX_DR_MIN
 
 
 def estimate(duration):
@@ -212,65 +219,93 @@ def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None):
 
 # --------------------------------------------------------------------------- 本体 (192 バイト化 + 暗号化)
 
-def write_body(ts_path, disk_path, muxrate, dtcp_id, out_path, progress=None, cancel=None):
+def write_body(ts_path, disk_dir, muxrate, dtcp_id, out_dir, progress=None, cancel=None):
     """188 バイト TS → 4 バイトの 27MHz タイムスタンプを前に付けた 192 バイトのパケット列 → 区間ごとに AES-128-CBC。
 
-    disk_path: 本体から見たこのファイルのパス (/disk0/00000015/NN/GG/QQQQ/0000/000.dat)。鍵の fb の計算に使う。
-    戻り値: {"packets": n, "size": バイト数}
+    SPLIT_PACKETS パケット (約 2GiB) ごとに 000.dat, 001.dat … へ分ける。鍵の区間番号と、ファイルごとの fb は、
+    ファイルごとに数え直す (docs/58 §2.2)。disk_dir: 本体から見たこの置き場のパス (/disk0/00000015/NN/GG/QQQQ/0000)。
+    戻り値: {"packets": 総数, "size": 総バイト数, "files": [{"name", "packets", "size"}]}
     """
     size = os.path.getsize(ts_path)
     if size % 188:
         raise MediaError("TS の大きさが 188 バイトの倍数ではない")
     n = size // 188
-    if n * 192 > SPLIT_SIZE:
-        raise MediaError("録画の本体が 2GiB を超えます (未対応)")
+    if n * 192 > body_limit():
+        raise MediaError("録画の本体が上限 (約 4GiB) を超えます")
     base = dd.base_key(dtcp_id)
-    fb = dd.path_fb(disk_path)
     delta = 27_000_000 * 188 * 8 / muxrate
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    seg_no = 0
+    os.makedirs(out_dir, exist_ok=True)
+    state = dict(g=None, name=None, fb=0, seg=0, pk=0)
+    files = []
     buf = bytearray()
+
+    def flush(data):
+        enc = dd.Cipher(dd.algorithms.AES(dd.segment_key(base, state["fb"], state["seg"])), dd.modes.CBC(bytes(16))).encryptor()
+        state["g"].write(enc.update(data) + enc.finalize())
+        state["seg"] += 1
+
+    def drain(final):
+        while len(buf) >= dd.SEGMENT:
+            flush(bytes(buf[:dd.SEGMENT]))
+            del buf[:dd.SEGMENT]
+        if final and buf:
+            flush(bytes(buf))
+            buf.clear()
+
+    def close_file():
+        if state["g"] is not None:
+            drain(True)
+            state["g"].close()
+            files.append(dict(name=state["name"], packets=state["pk"], size=state["pk"] * 192))
+            with open(os.path.join(out_dir, state["name"]), "rb") as f:        # 自己検証: 先頭の自動判別 fb がパス計算値と一致する
+                if dd.detect_fb(base, f.read(4096)) != state["fb"]:
+                    raise MediaError("暗号化の自己検証に失敗しました (鍵の判別が一致しない)")
+
+    def open_file(k):
+        state.update(name=f"{k:03d}.dat", seg=0, pk=0)
+        state["fb"] = dd.path_fb(f"{disk_dir}/{state['name']}")
+        state["g"] = open(os.path.join(out_dir, state["name"]), "wb")
+
     idx = 0
-
-    def flush(g, data):
-        nonlocal seg_no
-        enc = dd.Cipher(dd.algorithms.AES(dd.segment_key(base, fb, seg_no)), dd.modes.CBC(bytes(16))).encryptor()
-        g.write(enc.update(data) + enc.finalize())
-        seg_no += 1
-
-    with open(ts_path, "rb") as f, open(out_path, "wb") as g:
-        while True:
-            if cancel is not None and cancel():
-                raise Cancelled("中止しました")
-            blk = f.read(188 * 8192)
-            if not blk:
-                break
-            for o in range(0, len(blk), 188):
-                if blk[o] != 0x47:
-                    raise MediaError(f"TS の同期が取れない (パケット {idx})")
-                buf += struct.pack(">I", int(round(idx * delta)) & 0xFFFFFFFF)
-                buf += blk[o:o + 188]
-                idx += 1
-            while len(buf) >= dd.SEGMENT:
-                flush(g, bytes(buf[:dd.SEGMENT]))
-                del buf[:dd.SEGMENT]
-            if progress:
-                progress(idx / n)
-        if buf:
-            flush(g, bytes(buf))
-    # 自己検証: 先頭の自動判別 fb がパス計算値と一致する
-    with open(out_path, "rb") as f:
-        if dd.detect_fb(base, f.read(4096)) != fb:
-            raise MediaError("暗号化の自己検証に失敗しました (鍵の判別が一致しない)")
-    return {"packets": n, "size": n * 192}
+    try:
+        with open(ts_path, "rb") as f:
+            while True:
+                if cancel is not None and cancel():
+                    raise Cancelled("中止しました")
+                blk = f.read(188 * 8192)
+                if not blk:
+                    break
+                for o in range(0, len(blk), 188):
+                    if blk[o] != 0x47:
+                        raise MediaError(f"TS の同期が取れない (パケット {idx})")
+                    if idx % SPLIT_PACKETS == 0:
+                        close_file()
+                        open_file(idx // SPLIT_PACKETS)
+                    buf += struct.pack(">I", int(round(idx * delta)) & 0xFFFFFFFF)
+                    buf += blk[o:o + 188]
+                    idx += 1
+                    state["pk"] += 1
+                drain(False)
+                if progress:
+                    progress(idx / n)
+        close_file()
+    finally:
+        if state["g"] is not None and not state["g"].closed:
+            state["g"].close()
+    return {"packets": n, "size": n * 192, "files": files}
 
 
-def make_999(size, out_path):
-    """本体と同じ場所の ``999`` (1296 バイト。+0x00 = 本体のバイト数、+0x08 = 1、+0x20 = パケット数)。"""
+def make_999(parts, out_path):
+    """本体と同じ場所の ``999`` (1296 バイト、平文)。+0x00 = 本体の総バイト数 (u32)、+0x08 = ファイルの数、
+    +0x20 から、ファイルごとのパケット数 (u32)。実機の 2 ファイル録画 (総計 3.1GB) と、1 ファイルの録画で確かめた形 (docs/62 §15)。"""
+    files = parts["files"]
+    if len(files) > (1296 - 0x20) // 4 or parts["size"] >= 1 << 32:
+        raise MediaError("999 に書けない大きさの録画です")
     buf = bytearray(1296)
-    struct.pack_into("<I", buf, 0, size)
-    struct.pack_into("<I", buf, 8, 1)
-    struct.pack_into("<I", buf, 0x20, size // 192)
+    struct.pack_into("<I", buf, 0, parts["size"])
+    struct.pack_into("<I", buf, 8, len(files))
+    for i, fl in enumerate(files):
+        struct.pack_into("<I", buf, 0x20 + 4 * i, fl["packets"])
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(buf)

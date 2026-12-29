@@ -18,6 +18,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -111,17 +112,39 @@ def preflight(target, opts):
 
 # --------------------------------------------------------------------------- 進み具合
 
+def fmt_dur(sec):
+    m, s = divmod(int(round(sec)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}時間{m:02d}分{s:02d}秒" if h else f"{m}分{s:02d}秒"
+
+
+STAGE_LABEL = {"dr": "DR 画質の変換", "mo": "モバイル画質の変換", "idx": "索引・サムネイル", "body": "本体の暗号化", "up": "転送・MD5 照合"}
+
+
 class Progress:
-    """動画ごとの段階の重みで、全体の進み具合 (0〜1) を出す。"""
+    """動画ごとの段階の重みで、全体の進み具合 (0〜1) を出す。段階ごとの所要時間も数える。"""
     W = (("dr", 0.30), ("mo", 0.10), ("idx", 0.05), ("body", 0.10), ("up", 0.45))
 
     def __init__(self, cb, njobs):
         self.cb, self.n, self.job, self.base = cb, max(1, njobs), 0, 0.0
+        self.acc, self.cur, self.t = {}, None, time.time()
 
     def start_job(self, i):
         self.job = i
 
+    def breakdown(self):
+        """{段階: 秒}。直前の段階の分も数え終える。"""
+        now = time.time()
+        if self.cur is not None:
+            self.acc[self.cur] = self.acc.get(self.cur, 0.0) + (now - self.t)
+            self.t, self.cur = now, None
+        return dict(self.acc)
+
     def stage(self, name, frac, text):
+        now = time.time()
+        if self.cur is not None:
+            self.acc[self.cur] = self.acc.get(self.cur, 0.0) + (now - self.t)
+        self.cur, self.t = name, now
         off = 0.0
         for k, w in self.W:
             if k == name:
@@ -155,13 +178,14 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel):
     imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel)
     files, _ = ni.make_index(ts, "dr")
     log("  DR 画質の本体を暗号化")
-    r = imp_media.write_body(ts, f"{rec_disk}/{Q_DR}/0000/000.dat", plan["mux"], dtcp,
-                             os.path.join(stage, pre, Q_DR, "0000", "000.dat"),
+    r = imp_media.write_body(ts, f"{rec_disk}/{Q_DR}/0000", plan["mux"], dtcp, os.path.join(stage, pre, Q_DR, "0000"),
                              progress=lambda f: P.stage("body", f * 0.8, "本体を暗号化中"), cancel=cancel)
     os.remove(ts)
     parts["dr"] = dict(size=r["size"], index=ni.index_size(files), dur=int(r["packets"] * 188 * 8 / plan["mux"]))
-    imp_media.make_999(r["size"], os.path.join(stage, pre, Q_DR, "0000", "999"))
-    rels += [f"{pre}/{Q_DR}/0000/000.dat", f"{pre}/{Q_DR}/0000/999"]
+    imp_media.make_999(r, os.path.join(stage, pre, Q_DR, "0000", "999"))
+    rels += [f"{pre}/{Q_DR}/0000/{fl['name']}" for fl in r["files"]] + [f"{pre}/{Q_DR}/0000/999"]
+    if len(r["files"]) > 1:
+        log(f"  DR 画質の本体は {len(r['files'])} ファイルに分かれます ({r['size'] / 2**30:.2f} GiB)")
     rels += imp_media.write_files(stage, f"{pre}/{Q_DR}/0001", files)
     rels.append(f"{pre}/{Q_DR}/0002/")
 
@@ -183,13 +207,13 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel):
         log("  サムネイルの鍵が無いので、サムネイル無しで登録します (再生には影響しません)")
     P.stage("idx", 1.0, "索引を作成しました")
     log("  モバイル画質の本体を暗号化")
-    r = imp_media.write_body(ts, f"{rec_disk}/{Q_MOBILE}/0000/000.dat", imp_media.MUX_MOBILE, dtcp,
-                             os.path.join(stage, pre, Q_MOBILE, "0000", "000.dat"),
+    r = imp_media.write_body(ts, f"{rec_disk}/{Q_MOBILE}/0000", imp_media.MUX_MOBILE, dtcp,
+                             os.path.join(stage, pre, Q_MOBILE, "0000"),
                              progress=lambda f: P.stage("body", 0.8 + f * 0.2, "本体を暗号化中"), cancel=cancel)
     os.remove(ts)
     parts["mo"] = dict(size=r["size"], index=ni.index_size(files), dur=int(r["packets"] * 188 * 8 / imp_media.MUX_MOBILE))
-    imp_media.make_999(r["size"], os.path.join(stage, pre, Q_MOBILE, "0000", "999"))
-    rels += [f"{pre}/{Q_MOBILE}/0000/000.dat", f"{pre}/{Q_MOBILE}/0000/999"]
+    imp_media.make_999(r, os.path.join(stage, pre, Q_MOBILE, "0000", "999"))
+    rels += [f"{pre}/{Q_MOBILE}/0000/{fl['name']}" for fl in r["files"]] + [f"{pre}/{Q_MOBILE}/0000/999"]
     rels += imp_media.write_files(stage, f"{pre}/{Q_MOBILE}/0001", files)
     rels.append(f"{pre}/{Q_MOBILE}/0002/")
 
@@ -223,7 +247,14 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
     """動画を録画として登録する。戻り値: 登録した録画の [{rec_path, cont_id, api_id, title, ...}]"""
     if not jobs:
         raise RunError("登録する動画がありません")
+    t_start = time.time()
+    log_out = log
+
+    def log(s):                                          # すべての行に、開始からの経過時間を付ける
+        log_out(f"[{fmt_dur(time.time() - t_start)}] {s}")
+
     P = Progress(progress, len(jobs))
+    log(f"開始: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
     log(f"対象: {target.describe()}")
     target.check()
     mod = load_mod(opts)
@@ -339,6 +370,13 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
         shutil.rmtree(work, ignore_errors=True)
 
     target.finish(opts.restart, log)
+    elapsed = time.time() - t_start
+    bd = P.breakdown()
+    other = max(0.0, elapsed - sum(bd.values()))
+    log(f"終了: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}　所要時間 {fmt_dur(elapsed)} (動画 {len(results)} 本、動画の長さの合計 {fmt_dur(sum(j.info.duration for j in jobs))})")
+    log("内訳: " + "、".join(f"{STAGE_LABEL[k]} {fmt_dur(bd[k])}" for k, _ in P.W if k in bd) + f"、その他 (接続・DB・再起動など) {fmt_dur(other)}")
+    for r in results:
+        r["elapsed"] = elapsed
     if count0 is not None and opts.restart and target.kind == "ssh":
         n = target.api_count()
         if n == count0 + len(results):

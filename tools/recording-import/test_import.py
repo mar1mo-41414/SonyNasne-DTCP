@@ -95,9 +95,10 @@ class TestPure(Base):
 
     def test_dr_plan_lowers_bitrate_for_long_videos(self):
         self.assertEqual(imp_media.dr_plan(600)["mux"], 12_000_000)
+        self.assertEqual(imp_media.dr_plan(40 * 60)["mux"], 12_000_000)       # 2 ファイル (約 4GiB) までは 12Mbps のまま
         mux = imp_media.dr_plan(60 * 60)["mux"]
         self.assertLess(mux, 12_000_000)
-        self.assertLessEqual(mux / 8 * 3600 * 192 / 188, imp_media.SPLIT_SIZE)
+        self.assertLessEqual(mux / 8 * 3600 * 192 / 188, imp_media.body_limit())
         with self.assertRaises(imp_media.MediaError):
             imp_media.dr_plan(4 * 3600)
 
@@ -153,6 +154,68 @@ class TestTsStream(Base):
             f.write(b"\x00" * 188 * 4)
         with self.assertRaises(ts_stream.TsError):
             ts_stream.process(bad, os.path.join(self.tmp, "o.ts"), "dr")
+
+
+class TestSplitBody(Base):
+    """本体が約 2GiB ごとのファイルに分かれる場合 (分割の大きさを小さくして試す)。"""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, imp_media, "SPLIT_PACKETS", imp_media.SPLIT_PACKETS)     # 先に元の値を控える
+        self.addCleanup(setattr, imp_media, "MAX_FILES", imp_media.MAX_FILES)
+        imp_media.SPLIT_PACKETS = 30000                        # 5.76MB。鍵の区間 (5.23MB) を 1 つ超える大きさ
+        imp_media.MAX_FILES = 3                                # 3 ファイル以上でも書けることを確かめるため
+
+    def test_split_files_decrypt_and_999(self):
+        import random
+        rnd = random.Random(7)
+        n = 70000                                              # 30000 + 30000 + 10000
+        ts = os.path.join(self.tmp, "x.ts")
+        with open(ts, "wb") as f:
+            for _ in range(n):
+                f.write(b"\x47" + rnd.randbytes(187))
+        out = os.path.join(self.tmp, "body")
+        r = imp_media.write_body(ts, "/disk0/00000015/00/00/0001/0000", 12_000_000, FAKE_ID, out)
+        self.assertEqual([(x["name"], x["packets"]) for x in r["files"]], [("000.dat", 30000), ("001.dat", 30000), ("002.dat", 10000)])
+        self.assertEqual(r["size"], n * 192)
+        base = dd.base_key(FAKE_ID)
+        got = bytearray()
+        fbs = set()
+        for fl in r["files"]:
+            p = os.path.join(out, fl["name"])
+            self.assertEqual(os.path.getsize(p), fl["size"])
+            with open(p, "rb") as g:
+                fbs.add(dd.detect_fb(base, g.read(4096)))
+            with open(os.path.join(self.tmp, "d.ts"), "wb") as o:
+                dd.decrypt_file(p, o, base, fb=None, strip_ts=True)
+            with open(os.path.join(self.tmp, "d.ts"), "rb") as d:
+                got += d.read()
+        self.assertEqual(len(fbs), 3)                          # ファイルごとに fb が違う
+        with open(ts, "rb") as f:
+            self.assertEqual(bytes(got), f.read())
+        # タイムスタンプはファイルをまたいで続く
+        with open(os.path.join(out, "001.dat"), "rb") as g:
+            head = g.read(4096)
+        import struct
+        dec = dd.Cipher(dd.algorithms.AES(dd.segment_key(base, dd.path_fb("/disk0/00000015/00/00/0001/0000/001.dat"), 0)),
+                        dd.modes.CBC(bytes(16))).decryptor().update(head)
+        self.assertEqual(struct.unpack(">I", dec[:4])[0], int(round(30000 * 27_000_000 * 188 * 8 / 12_000_000)) & 0xFFFFFFFF)
+        # 999: 総バイト数 / ファイル数 / ファイルごとのパケット数
+        p999 = os.path.join(self.tmp, "999")
+        imp_media.make_999(r, p999)
+        with open(p999, "rb") as f:
+            d = f.read()
+        self.assertEqual(len(d), 1296)
+        self.assertEqual(struct.unpack_from("<III", d, 0), (n * 192, 0, 3))
+        self.assertEqual(struct.unpack_from("<III", d, 0x20), (30000, 30000, 10000))
+
+    def test_limit(self):
+        ts = os.path.join(self.tmp, "big.ts")
+        imp_media.MAX_FILES = 2
+        with open(ts, "wb") as f:
+            f.truncate(188 * (2 * 30000 + 1))
+        with self.assertRaises(imp_media.MediaError):
+            imp_media.write_body(ts, "/disk0/x", 12_000_000, FAKE_ID, os.path.join(self.tmp, "o"))
 
 
 # --------------------------------------------------------------------------- DB
@@ -290,6 +353,32 @@ class TestEndToEnd(Base):
         # 控えが取れている
         bk = os.path.join(self.tmp, "bk")
         self.assertEqual(len(os.listdir(os.path.join(bk, os.listdir(bk)[0], "00"))), 4)
+
+    def test_register_split_body(self):
+        """DR の本体が 2 ファイルに分かれる録画 (分割の大きさを小さくして試す)。"""
+        t = self.hdd()
+        saved = imp_media.SPLIT_PACKETS
+        imp_media.SPLIT_PACKETS = 20000
+        try:
+            imp_run.run(t, [self.job()], self.opts(), log=lambda s: None)
+        finally:
+            imp_media.SPLIT_PACKETS = saved
+        d = os.path.join(self.root, imp_target.ROOT_DIR, "00", "00", "0001", "0000")
+        self.assertEqual(sorted(os.listdir(d)), ["000.dat", "001.dat", "999"])
+        e = imp_db.BucketDb.load(t, MOD).entries()[0]
+        total = sum(os.path.getsize(os.path.join(d, n)) for n in ("000.dat", "001.dat"))
+        self.assertEqual(int(e.findtext("st_c_size1")), total)
+        import struct
+        with open(os.path.join(d, "999"), "rb") as f:
+            self.assertEqual(struct.unpack_from("<III", f.read(), 0)[::2], (total, 2))
+        ts = os.path.join(self.tmp, "all.ts")
+        with open(ts, "wb") as o:
+            for n in ("000.dat", "001.dat"):
+                dd.decrypt_file(os.path.join(d, n), o, dd.base_key(FAKE_ID), fb=None, strip_ts=True)
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", ts, "-f", "null", "-"], capture_output=True, text=True)
+        self.assertEqual(r.stderr.strip(), "")
+        self.assertIn("mpeg2video", subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", ts],
+                                                   capture_output=True, text=True).stdout)
 
     def test_second_run_adds_after_first(self):
         t = self.hdd()

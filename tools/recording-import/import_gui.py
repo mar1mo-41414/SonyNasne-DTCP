@@ -103,7 +103,7 @@ class ProgramDialog(tk.Toplevel):
         try:
             mux = imp_media.dr_plan(info.duration)["mux"]
             if mux < imp_media.MUX_DR_MAX:
-                det += f"\n長い動画のため、DR 画質のビットレートを {mux / 1e6:.1f} Mbps に下げて作ります (録画 1 本は約 2GiB まで)"
+                det += f"\n長い動画のため、DR 画質のビットレートを {mux / 1e6:.1f} Mbps に下げて作ります (録画 1 本の本体は約 4GiB まで)"
         except imp_media.MediaError as e:
             det += f"\n{e}"
         ttk.Label(self, text=det, foreground="#555").grid(row=1, column=0, columnspan=3, sticky="w", padx=8)
