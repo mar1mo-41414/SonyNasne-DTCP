@@ -2,7 +2,8 @@
 
 TS から nasne の録画の索引ファイル (`<録画>/<画質>/0001/` の下の 8 ファイル) を作る参照実装。
 形式と検証は [docs/62 §12](../../docs/62_arbitrary_video_recording_import.md#12-索引-画質0001-の下の形式と合成-2026-12-29)。
-録画の登録そのもの (DB の書き方、本体の暗号化) はここには含まない。
+録画の登録そのもの (DB の書き方、本体の暗号化) は [tools/recording-import](../recording-import/) (動画を録画として登録する GUI) にある。
+このディレクトリは、その部品 (索引 `nasne_index.py`、サムネイル `nasne_thumb.py`、TS の下ごしらえ `ts_stream.py`・`fix_ts.py`・`mimic_ts.py`) を持つ。
 
 ## 使い方
 
@@ -39,3 +40,14 @@ python3 mimic_ts.py fixed.ts out.ts dr --flip-adts
 - `fix_ts.py`: PMT を作り直す。映像・音声 ES に stream identifier 記述子 (component_tag 0x00・0x10) を付け、プログラム情報は実録画の値を使う。これ単独の効果は切り分けていない。
 - `mimic_ts.py --flip-adts`: ffmpeg が ID=0 (MPEG-4 AAC) で作る ADTS ヘッダを ID=1 にする。ビット 1 つの書き換えで、サイズも位置も変わらない。
 - `mimic_ts.py --pcr-pid 0x1ff`: PCR を専用 PID に移す (実録画の形)。音が出るかどうかには関係しなかった。使わなくてよい。
+
+`ts_stream.py` は、上の 2) と 3) を 1 回の走査で行う (長い動画でもメモリを使わない)。出力は 2) → 3) を順に掛けたものとバイト一致する。
+
+```bash
+python3 ts_stream.py raw.ts out.ts dr          # 画質: dr または mobile
+```
+
+## サムネイル
+
+`nasne_thumb.py` が、録画のサムネイル (`0000/0001/002.dat` と `0000/0003/004.dat`) を TS から作る ([docs/62 §14](../../docs/62_arbitrary_video_recording_import.md#14-サムネイル-00000001002dat00000003004dat))。
+公式アプリ共通の AES 鍵は含めていない。鍵は引数、環境変数 `NASNE_THUMB_KEY` (16 進 32 桁) / `NASNE_THUMB_KEY_FILE`、または隣の `TorneMobileHomeBrew` の `thumbnail.dart` から読む。

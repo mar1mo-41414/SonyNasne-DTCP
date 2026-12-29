@@ -40,7 +40,8 @@ def keyframes(ts_path):
 
 def pmt_section(ts_path):
     """TS の最初の PMT セクション (table_id 0x02 から CRC32 まで) を返す。"""
-    data = open(ts_path, "rb").read(PKT * 4000)
+    with open(ts_path, "rb") as f:
+        data = f.read(PKT * 4000)
     pmt_pid = None
     for i in range(0, len(data) - PKT, PKT):
         p = data[i:i + PKT]
