@@ -20,3 +20,22 @@ PY
 
 - `st_i_size` は、DB の録画エントリの索引サイズ欄に入れる値 (索引ファイルの合計 + 1296)。
 - 実録画との一致: モバイル 1 組は 8 ファイル全バイト一致。DR 1 組は、最後のキーフレームを索引から除いた場合に全バイト一致 (実録画は DR でそれを含めなかった。含める条件は未解明)。
+
+## TS の下ごしらえ (公式アプリで音を出すため)
+
+ffmpeg が作った TS をそのまま登録すると、公式アプリでは映像だけで音が出なかった。次の 3 段で、公式アプリでも音が出ることを確かめた ([docs/62 §13](../../docs/62_arbitrary_video_recording_import.md#13-音声が出ない-原因は-adts-ヘッダの-id-ビット-2026-12-29解決))。
+
+```bash
+# 1) 映像 PID 0x100・音声 PID 0x110、PMT の PID 0x1F0、番組番号 0xDE00 で多重化 (muxrate は DR 12M、モバイル 2.4M の例)
+ffmpeg -i in.mp4 -map 0:v -map 0:a -c:v ... -c:a aac -streamid 0:256 -streamid 1:272 \
+  -mpegts_pmt_start_pid 0x1f0 -mpegts_service_id 0xde00 -mpegts_transport_stream_id 0x7880 \
+  -muxrate 12M -f mpegts raw.ts
+# 2) PMT を実録画と同じ構成 (記述子つき) に差し替える。パケットの数と位置は変わらない
+python3 fix_ts.py raw.ts fixed.ts dr            # 画質: dr または mobile
+# 3) 音声の ADTS ヘッダの ID ビットを 1 (MPEG-2 AAC) にする。公式アプリで音を出すのに決定的だった
+python3 mimic_ts.py fixed.ts out.ts dr --flip-adts
+```
+
+- `fix_ts.py`: PMT を作り直す。映像・音声 ES に stream identifier 記述子 (component_tag 0x00・0x10) を付け、プログラム情報は実録画の値を使う。これ単独の効果は切り分けていない。
+- `mimic_ts.py --flip-adts`: ffmpeg が ID=0 (MPEG-4 AAC) で作る ADTS ヘッダを ID=1 にする。ビット 1 つの書き換えで、サイズも位置も変わらない。
+- `mimic_ts.py --pcr-pid 0x1ff`: PCR を専用 PID に移す (実録画の形)。音が出るかどうかには関係しなかった。使わなくてよい。
