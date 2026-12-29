@@ -1,0 +1,3 @@
+# 実行時のデータ (GUI の設定、ssh の known_hosts、DB の控え)。コミットしない。
+data/
+__pycache__/

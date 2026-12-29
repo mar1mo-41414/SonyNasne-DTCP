@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""動画を nasne の録画として登録する GUI (Tkinter。Linux / macOS / Windows)。
+
+  1. 登録先を選ぶ: sshd を入れた nasne (ssh)、または PC にマウントした nasne の内蔵 HDD
+  2. 登録する動画を追加する
+  3. 動画ごとに「タイトル設定」で番組名・番組概要・番組詳細・ジャンル・チャンネル名・放送日時を入れる
+  4. 「登録を開始」: 変換 (DR 画質とモバイル画質) → 暗号化 → 送信 → 録画 DB に登録
+登録した録画は、公式アプリ・HBe の録画一覧に並び、再生できる。仕組みは docs/62、処理の本体は imp_run.py。
+
+nasne は DB の反映のために再起動する (約 30 秒。録画・ダビング中は避ける)。内蔵 HDD を PC に挿した場合は再起動不要で、
+HDD を本体に戻せば反映される。登録の前に DB の控え (data/backup/) を取る。機器 ID は保存せず、ログにも出さない。
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import queue
+import sys
+import threading
+import traceback
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import imp_db       # noqa: E402
+import imp_media    # noqa: E402
+import imp_run      # noqa: E402
+import imp_target   # noqa: E402
+import nasne_thumb  # noqa: E402
+
+SETTINGS = os.path.join(imp_target.DATA_DIR, "gui_settings.json")
+GENRE_NONE = "(なし)"
+GENRE_ITEMS = [GENRE_NONE] + [f"{v}" for k, v in imp_db.GENRES.items()]
+GENRE_BY_LABEL = {v: k for k, v in imp_db.GENRES.items()}
+KNOWN_ERRORS = (imp_run.RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, ValueError)
+VIDEO_TYPES = [("動画", "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.m2ts *.mts *.flv *.wmv *.mpg *.mpeg *.m4v"), ("すべてのファイル", "*.*")]
+
+
+# --------------------------------------------------------------------------- 設定
+
+def load_settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(d):
+    try:
+        os.makedirs(imp_target.DATA_DIR, exist_ok=True)
+        with open(SETTINGS, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+    except Exception:
+        pass                                              # 設定は利便のため。作業は止めない
+
+
+def human_dur(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def human_size(n):
+    return f"{n / 2**30:.1f} GiB" if n >= 2**30 else f"{n / 2**20:.0f} MiB"
+
+
+def detect_disks():
+    """録画 DB (00000015/) のあるマウント先の候補。"""
+    roots = []
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
+    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt", "/Volumes"):
+        try:
+            roots += [os.path.join(base, n) for n in sorted(os.listdir(base))]
+        except OSError:
+            pass
+    if sys.platform == "win32":
+        roots += [f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+    return [r for r in roots if os.path.isdir(os.path.join(r, imp_target.ROOT_DIR, imp_db.BUCKET))]
+
+
+# --------------------------------------------------------------------------- タイトル設定画面
+
+class ProgramDialog(tk.Toplevel):
+    """動画 1 本の、番組名・番組情報を入力する画面。OK すると self.result に Program が入る。"""
+
+    def __init__(self, parent, job, apply_all=None):
+        super().__init__(parent)
+        self.title("タイトル設定 — 番組名・番組情報")
+        self.transient(parent)
+        self.resizable(True, True)
+        self.job, self.result, self.apply_all = job, None, apply_all
+        p = job.program
+        self.rows = [list(r) for r in p.details]
+        pad = dict(padx=8, pady=4)
+
+        info = job.info
+        ttk.Label(self, text=f"動画: {os.path.basename(job.path)}", font=("", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", **pad)
+        det = f"長さ {human_dur(info.duration)}　{info.width}×{info.height}　{'音声あり' if info.has_audio else '音声なし (無音の音声を付けます)'}"
+        try:
+            mux = imp_media.dr_plan(info.duration)["mux"]
+            if mux < imp_media.MUX_DR_MAX:
+                det += f"\n長い動画のため、DR 画質のビットレートを {mux / 1e6:.1f} Mbps に下げて作ります (録画 1 本は約 2GiB まで)"
+        except imp_media.MediaError as e:
+            det += f"\n{e}"
+        ttk.Label(self, text=det, foreground="#555").grid(row=1, column=0, columnspan=3, sticky="w", padx=8)
+
+        body = ttk.Frame(self)
+        body.grid(row=2, column=0, columnspan=3, sticky="nsew", **pad)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+        body.columnconfigure(1, weight=1)
+        r = 0
+
+        ttk.Label(body, text="番組名").grid(row=r, column=0, sticky="ne", pady=3)
+        self.v_title = tk.StringVar(value=p.title)
+        ttk.Entry(body, textvariable=self.v_title).grid(row=r, column=1, columnspan=2, sticky="ew", pady=3)
+        r += 1
+        ttk.Label(body, text="番組概要").grid(row=r, column=0, sticky="ne", pady=3)
+        self.t_short = tk.Text(body, height=3, width=60, wrap="word", undo=True)
+        self.t_short.insert("1.0", p.short)
+        self.t_short.grid(row=r, column=1, columnspan=2, sticky="ew", pady=3)
+        r += 1
+
+        ttk.Label(body, text="番組詳細").grid(row=r, column=0, sticky="ne", pady=3)
+        box = ttk.Frame(body)
+        box.grid(row=r, column=1, columnspan=2, sticky="nsew", pady=3)
+        body.rowconfigure(r, weight=1)
+        box.columnconfigure(0, weight=1)
+        box.rowconfigure(0, weight=1)
+        self.lb = tk.Listbox(box, height=4, exportselection=False)
+        self.lb.grid(row=0, column=0, rowspan=3, sticky="nsew")
+        sb = ttk.Scrollbar(box, command=self.lb.yview)
+        sb.grid(row=0, column=1, rowspan=3, sticky="ns")
+        self.lb.configure(yscrollcommand=sb.set)
+        ttk.Button(box, text="追加", command=self._row_add).grid(row=0, column=2, padx=(6, 0), sticky="ew")
+        ttk.Button(box, text="選択を更新", command=self._row_update).grid(row=1, column=2, padx=(6, 0), sticky="ew")
+        ttk.Button(box, text="削除", command=self._row_del).grid(row=2, column=2, padx=(6, 0), sticky="ew")
+        self.lb.bind("<<ListboxSelect>>", self._row_select)
+        r += 1
+        ttk.Label(body, text="　見出し").grid(row=r, column=0, sticky="e")
+        self.v_dname = tk.StringVar(value="番組内容")
+        ttk.Entry(body, textvariable=self.v_dname).grid(row=r, column=1, columnspan=2, sticky="ew", pady=2)
+        r += 1
+        ttk.Label(body, text="　本文").grid(row=r, column=0, sticky="ne")
+        self.t_detail = tk.Text(body, height=5, width=60, wrap="word", undo=True)
+        self.t_detail.grid(row=r, column=1, columnspan=2, sticky="nsew", pady=2)
+        body.rowconfigure(r, weight=1)
+        r += 1
+        ttk.Label(body, text="　見出しは「番組内容」「出演者」「制作」などの小見出し。1 項目ずつ入力して「追加」(最大 8)。",
+                  foreground="#666").grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
+
+        ttk.Label(body, text="ジャンル").grid(row=r, column=0, sticky="e", pady=3)
+        gf = ttk.Frame(body)
+        gf.grid(row=r, column=1, columnspan=2, sticky="w", pady=3)
+        self.v_gn = []
+        cur = [imp_db.GENRES.get(c1) for c1, _ in p.genres] + [None] * imp_db.MAX_GENRES
+        for i in range(imp_db.MAX_GENRES):
+            v = tk.StringVar(value=cur[i] or GENRE_NONE)
+            ttk.Combobox(gf, textvariable=v, values=GENRE_ITEMS, state="readonly", width=18).grid(row=0, column=i, padx=(0, 6))
+            self.v_gn.append(v)
+        r += 1
+
+        ttk.Label(body, text="チャンネル名").grid(row=r, column=0, sticky="e", pady=3)
+        self.v_ch = tk.StringVar(value=p.channel)
+        ttk.Entry(body, textvariable=self.v_ch, width=24).grid(row=r, column=1, sticky="w", pady=3)
+        ttk.Label(body, text="一覧に出る放送局名", foreground="#666").grid(row=r, column=2, sticky="w")
+        r += 1
+
+        ttk.Label(body, text="放送日時").grid(row=r, column=0, sticky="e", pady=3)
+        df = ttk.Frame(body)
+        df.grid(row=r, column=1, columnspan=2, sticky="w", pady=3)
+        self.v_start = tk.StringVar(value=imp_db.fmt_start(p.start or info.mtime))
+        ttk.Entry(df, textvariable=self.v_start, width=18).pack(side="left")
+        ttk.Button(df, text="ファイルの日時", command=lambda: self.v_start.set(imp_db.fmt_start(info.mtime))).pack(side="left", padx=4)
+        ttk.Button(df, text="現在", command=lambda: self.v_start.set(imp_db.fmt_start(int(datetime.datetime.now().timestamp())))).pack(side="left")
+        ttk.Label(df, text="　日本時間。例: 2026-12-29 20:00", foreground="#666").pack(side="left")
+        r += 1
+
+        ttk.Label(body, text="画面の縦横比").grid(row=r, column=0, sticky="e", pady=3)
+        af = ttk.Frame(body)
+        af.grid(row=r, column=1, columnspan=2, sticky="w", pady=3)
+        self.v_wide = tk.BooleanVar(value=p.wide)
+        ttk.Radiobutton(af, text="16:9", variable=self.v_wide, value=True).pack(side="left")
+        ttk.Radiobutton(af, text="4:3", variable=self.v_wide, value=False).pack(side="left", padx=8)
+        ttk.Label(af, text=f"(動画は {info.width * info.sar[0] / (info.height * info.sar[1]):.2f}:1 → 黒帯を付けて収めます)", foreground="#666").pack(side="left")
+
+        bf = ttk.Frame(self)
+        bf.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
+        if apply_all:
+            ttk.Button(bf, text="チャンネル名とジャンルを全動画に適用", command=self._apply_all).pack(side="left")
+        ttk.Button(bf, text="キャンセル", command=self.destroy).pack(side="right")
+        ttk.Button(bf, text="OK", command=self._ok, default="active").pack(side="right", padx=6)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._refresh_rows()
+        self.geometry("720x640")
+        self.minsize(600, 560)
+        self.grab_set()
+        self.focus_set()
+
+    # --- 番組詳細の行
+    def _refresh_rows(self, sel=None):
+        self.lb.delete(0, "end")
+        for n, b in self.rows:
+            self.lb.insert("end", f"{n}: {b.splitlines()[0][:50] if b else ''}")
+        if sel is not None and 0 <= sel < len(self.rows):
+            self.lb.selection_set(sel)
+
+    def _fields(self):
+        return self.v_dname.get().strip(), self.t_detail.get("1.0", "end").strip()
+
+    def _row_add(self):
+        n, b = self._fields()
+        if not (n or b):
+            return
+        if len(self.rows) >= imp_db.MAX_DETAILS:
+            messagebox.showwarning("番組詳細", f"番組詳細は {imp_db.MAX_DETAILS} 項目までです", parent=self)
+            return
+        self.rows.append([n or "番組内容", b])
+        self._refresh_rows(len(self.rows) - 1)
+        self.t_detail.delete("1.0", "end")
+
+    def _row_update(self):
+        s = self.lb.curselection()
+        if s:
+            n, b = self._fields()
+            self.rows[s[0]] = [n or "番組内容", b]
+            self._refresh_rows(s[0])
+
+    def _row_del(self):
+        s = self.lb.curselection()
+        if s:
+            del self.rows[s[0]]
+            self._refresh_rows(min(s[0], len(self.rows) - 1))
+
+    def _row_select(self, _e=None):
+        s = self.lb.curselection()
+        if s:
+            n, b = self.rows[s[0]]
+            self.v_dname.set(n)
+            self.t_detail.delete("1.0", "end")
+            self.t_detail.insert("1.0", b)
+
+    # --- 確定
+    def _genres(self):
+        return [(GENRE_BY_LABEL[v.get()], "f") for v in self.v_gn if v.get() in GENRE_BY_LABEL]
+
+    def _program(self):
+        rows = [tuple(x) for x in self.rows]               # 入力欄だけにある内容は「追加」されるまで入れない (_ok で確認する)
+        return imp_db.validate(imp_db.Program(
+            title=self.v_title.get(), short=self.t_short.get("1.0", "end"), details=rows, genres=self._genres(),
+            channel=self.v_ch.get(), start=imp_db.parse_start(self.v_start.get()), wide=bool(self.v_wide.get())))
+
+    def _ok(self):
+        n, b = self._fields()
+        if b and not self.lb.curselection() and not any(r[1] == b for r in self.rows):
+            if messagebox.askyesno("番組詳細", "入力中の番組詳細がまだ「追加」されていません。追加してから OK しますか？", parent=self):
+                self._row_add()
+        try:
+            self.result = self._program()
+        except ValueError as e:
+            messagebox.showwarning("入力を確認してください", str(e), parent=self)
+            return
+        self.destroy()
+
+    def _apply_all(self):
+        try:
+            prog = self._program()
+        except ValueError as e:
+            messagebox.showwarning("入力を確認してください", str(e), parent=self)
+            return
+        self.apply_all(prog.channel, prog.genres)
+        messagebox.showinfo("適用", "他の動画にも、チャンネル名とジャンルを適用しました", parent=self)
+
+
+# --------------------------------------------------------------------------- 本体の画面
+
+class ImportApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("nasne 録画取り込み — 動画を録画として登録")
+        self.geometry("900x860")
+        self.minsize(780, 700)
+        self.q = queue.Queue()
+        self.cancel_ev = threading.Event()
+        self.running = False
+        self.jobs = []                                     # imp_run.Job
+        st = load_settings()
+        self.v_kind = tk.StringVar(value=st.get("kind", "ssh"))
+        self.v_host = tk.StringVar(value=st.get("host", ""))
+        self.v_user = tk.StringVar(value=st.get("user", "root"))
+        self.v_key = tk.StringVar(value=st.get("key", ""))
+        self.v_port = tk.StringVar(value=str(st.get("port", 22)))
+        self.v_hdd = tk.StringVar(value=st.get("hdd", ""))
+        self.v_sys1 = tk.StringVar(value=st.get("sys1", ""))
+        self.v_id = tk.StringVar(value="")                 # 保存しない
+        self.v_work = tk.StringVar(value=st.get("work", ""))
+        self.v_thumbkey = tk.StringVar(value=st.get("thumbkey", ""))
+        self.v_scripts = tk.StringVar(value=st.get("scripts", ""))
+        self.v_restart = tk.BooleanVar(value=st.get("restart", True))
+        self._build()
+        self._on_kind()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._poll)
+
+    # --- 画面の組み立て
+    def _build(self):
+        pad = dict(padx=8, pady=4)
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(2, weight=1)
+        self.rowconfigure(5, weight=1)
+
+        tgt = ttk.LabelFrame(self, text="1. 登録先")
+        tgt.grid(row=0, column=0, sticky="ew", **pad)
+        tgt.columnconfigure(1, weight=1)
+        kf = ttk.Frame(tgt)
+        kf.grid(row=0, column=0, columnspan=4, sticky="w", padx=6, pady=2)
+        ttk.Radiobutton(kf, text="sshd を入れた nasne", variable=self.v_kind, value="ssh", command=self._on_kind).pack(side="left")
+        ttk.Radiobutton(kf, text="PC にマウントした nasne の内蔵 HDD", variable=self.v_kind, value="hdd", command=self._on_kind).pack(side="left", padx=14)
+
+        self.f_ssh = ttk.Frame(tgt)
+        self.f_ssh.grid(row=1, column=0, columnspan=4, sticky="ew", padx=6)
+        self.f_ssh.columnconfigure(1, weight=1)
+        ttk.Label(self.f_ssh, text="アドレス").grid(row=0, column=0, sticky="e")
+        ttk.Entry(self.f_ssh, textvariable=self.v_host).grid(row=0, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Label(self.f_ssh, text="ユーザー").grid(row=0, column=2, sticky="e")
+        ttk.Entry(self.f_ssh, textvariable=self.v_user, width=10).grid(row=0, column=3, padx=4)
+        ttk.Label(self.f_ssh, text="ssh の鍵").grid(row=1, column=0, sticky="e")
+        ttk.Entry(self.f_ssh, textvariable=self.v_key).grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(self.f_ssh, text="選択…", command=lambda: self._pick_file(self.v_key, "ssh の秘密鍵")).grid(row=1, column=2)
+        ttk.Label(self.f_ssh, text="ポート").grid(row=1, column=3, sticky="e")
+        ttk.Entry(self.f_ssh, textvariable=self.v_port, width=6).grid(row=1, column=4, padx=4)
+        ttk.Label(self.f_ssh, text="鍵は空欄なら ssh-agent / 既定の鍵を使います (パスワード認証は使えません)", foreground="#666").grid(
+            row=2, column=1, columnspan=4, sticky="w")
+
+        self.f_hdd = ttk.Frame(tgt)
+        self.f_hdd.grid(row=2, column=0, columnspan=4, sticky="ew", padx=6)
+        self.f_hdd.columnconfigure(1, weight=1)
+        ttk.Label(self.f_hdd, text="データ区画").grid(row=0, column=0, sticky="e")
+        ttk.Entry(self.f_hdd, textvariable=self.v_hdd).grid(row=0, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(self.f_hdd, text="選択…", command=lambda: self._pick_dir(self.v_hdd, "内蔵 HDD のデータ区画 (00000015 がある場所)")).grid(row=0, column=2)
+        ttk.Button(self.f_hdd, text="自動検出", command=self._detect).grid(row=0, column=3, padx=4)
+        ttk.Label(self.f_hdd, text="sys1 の場所").grid(row=1, column=0, sticky="e")
+        ttk.Entry(self.f_hdd, textvariable=self.v_sys1).grid(row=1, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(self.f_hdd, text="選択…", command=lambda: self._pick_dir(self.v_sys1, "00110022.dlm のある場所 (sys1)")).grid(row=1, column=2)
+        ttk.Label(self.f_hdd, text="DTCP ID").grid(row=2, column=0, sticky="e")
+        ttk.Entry(self.f_hdd, textvariable=self.v_id, show="•", width=16).grid(row=2, column=1, sticky="w", padx=4, pady=2)
+        ttk.Label(self.f_hdd, text="sys1 が無いときだけ。基板裏面の DTCP ラベルの 16 進 10 桁 (保存しません)", foreground="#666").grid(
+            row=3, column=1, columnspan=3, sticky="w")
+
+        cf = ttk.Frame(tgt)
+        cf.grid(row=3, column=0, columnspan=4, sticky="ew", padx=6, pady=4)
+        ttk.Button(cf, text="接続確認 (登録済みの録画を読む)", command=self._check).pack(side="left")
+        self.v_conn = tk.StringVar(value="")
+        ttk.Label(cf, textvariable=self.v_conn).pack(side="left", padx=10)
+
+        ex = ttk.LabelFrame(self, text="登録済みの録画 (参考)")
+        ex.grid(row=1, column=0, sticky="ew", **pad)
+        ex.columnconfigure(0, weight=1)
+        self.tv_ex = ttk.Treeview(ex, columns=("path", "when", "dur", "title"), show="headings", height=4)
+        for c, t, w in (("path", "場所", 60), ("when", "放送日時", 150), ("dur", "長さ", 60), ("title", "番組名", 560)):
+            self.tv_ex.heading(c, text=t)
+            self.tv_ex.column(c, width=w, anchor="w", stretch=(c == "title"))
+        self.tv_ex.grid(row=0, column=0, sticky="ew")
+        sb = ttk.Scrollbar(ex, command=self.tv_ex.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.tv_ex.configure(yscrollcommand=sb.set)
+
+        vf = ttk.LabelFrame(self, text="2. 登録する動画 (ダブルクリックで「タイトル設定」)")
+        vf.grid(row=2, column=0, sticky="nsew", **pad)
+        vf.columnconfigure(0, weight=1)
+        vf.rowconfigure(0, weight=1)
+        self.tv = ttk.Treeview(vf, columns=("title", "file", "dur", "wide"), show="headings", height=5, selectmode="browse")
+        for c, t, w in (("title", "番組名", 300), ("file", "ファイル", 260), ("dur", "長さ", 60), ("wide", "縦横比", 60)):
+            self.tv.heading(c, text=t)
+            self.tv.column(c, width=w, minwidth=w if c in ("dur", "wide") else 120, anchor="w", stretch=c in ("title", "file"))
+        self.tv.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(vf, command=self.tv.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.tv.configure(yscrollcommand=sb.set)
+        self.tv.bind("<Double-1>", lambda e: self._edit())
+        bf = ttk.Frame(vf)
+        bf.grid(row=0, column=2, sticky="n", padx=6)
+        ttk.Button(bf, text="動画を追加…", command=self._add).pack(fill="x", pady=2)
+        ttk.Button(bf, text="タイトル設定…", command=self._edit).pack(fill="x", pady=2)
+        ttk.Button(bf, text="削除", command=self._remove).pack(fill="x", pady=2)
+
+        op = ttk.LabelFrame(self, text="詳細設定")
+        op.grid(row=3, column=0, sticky="ew", **pad)
+        op.columnconfigure(1, weight=1)
+        ttk.Label(op, text="作業フォルダ").grid(row=0, column=0, sticky="e")
+        ttk.Entry(op, textvariable=self.v_work).grid(row=0, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(op, text="選択…", command=lambda: self._pick_dir(self.v_work, "作業フォルダ (変換の途中経過を置く。空きが要る)")).grid(row=0, column=2, padx=4)
+        ttk.Label(op, text="空欄で OS の一時フォルダ。動画 1 本あたり、DR 画質の 2 倍強の空きが要ります", foreground="#666").grid(row=1, column=1, columnspan=2, sticky="w")
+        ttk.Label(op, text="サムネイルの鍵").grid(row=2, column=0, sticky="e")
+        ttk.Entry(op, textvariable=self.v_thumbkey).grid(row=2, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(op, text="選択…", command=lambda: self._pick_file(self.v_thumbkey, "サムネイルの鍵 (16 進のファイル / thumbnail.dart)")).grid(row=2, column=2, padx=4)
+        try:
+            nasne_thumb.find_key()
+            hint = "空欄で自動検出 (見つかっています)"
+        except nasne_thumb.KeyNotFound:
+            hint = "空欄で自動検出 (今は見つかっていません。無くても登録できますが、一覧にサムネイルが出ません)"
+        ttk.Label(op, text=hint, foreground="#666").grid(row=3, column=1, columnspan=2, sticky="w")
+        ttk.Label(op, text="姉妹リポジトリ").grid(row=4, column=0, sticky="e")
+        ttk.Entry(op, textvariable=self.v_scripts).grid(row=4, column=1, sticky="ew", padx=4, pady=2)
+        ttk.Button(op, text="選択…", command=lambda: self._pick_dir(self.v_scripts, "SonyNasne-debian の scripts/")).grid(row=4, column=2, padx=4)
+        ttk.Label(op, text="SonyNasne-debian の scripts/ (空欄で ../SonyNasne-debian/scripts を探します)", foreground="#666").grid(row=5, column=1, columnspan=2, sticky="w")
+        self.cb_restart = ttk.Checkbutton(op, text="登録後に nasne を再起動する (DB の反映に必要。約 30 秒。録画・ダビング中は避ける)", variable=self.v_restart)
+        self.cb_restart.grid(row=6, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+
+        rf = ttk.Frame(self)
+        rf.grid(row=4, column=0, sticky="ew", **pad)
+        rf.columnconfigure(1, weight=1)
+        self.b_start = ttk.Button(rf, text="登録を開始", command=self._start)
+        self.b_start.grid(row=0, column=0, padx=(0, 8))
+        self.pb = ttk.Progressbar(rf, maximum=1000)
+        self.pb.grid(row=0, column=1, sticky="ew")
+        self.b_cancel = ttk.Button(rf, text="中止", command=self._cancel, state="disabled")
+        self.b_cancel.grid(row=0, column=2, padx=(8, 0))
+        self.v_status = tk.StringVar(value="登録先と動画を選んでください")
+        ttk.Label(rf, textvariable=self.v_status).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        lf = ttk.LabelFrame(self, text="ログ")
+        lf.grid(row=5, column=0, sticky="nsew", **pad)
+        lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
+        self.log = tk.Text(lf, height=8, wrap="word", state="disabled")
+        self.log.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(lf, command=self.log.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.log.configure(yscrollcommand=sb.set)
+
+    # --- 小さな操作
+    def _on_kind(self):
+        ssh = self.v_kind.get() == "ssh"
+        (self.f_ssh if ssh else self.f_hdd).grid()
+        (self.f_hdd if ssh else self.f_ssh).grid_remove()
+        self.cb_restart.state(["!disabled"] if ssh else ["disabled"])
+
+    def _pick_file(self, var, title):
+        p = filedialog.askopenfilename(title=title, parent=self)
+        if p:
+            var.set(p)
+
+    def _pick_dir(self, var, title):
+        p = filedialog.askdirectory(title=title, parent=self)
+        if p:
+            var.set(p)
+
+    def _detect(self):
+        found = detect_disks()
+        if not found:
+            messagebox.showinfo("自動検出", "録画 DB (00000015/00) のある場所が見つかりませんでした。\n"
+                                "内蔵 HDD のデータ区画 (XFS) をマウントして、その場所を「選択…」で指定してください。", parent=self)
+            return
+        self.v_hdd.set(found[0])
+        self._log_line(f"検出: {', '.join(found)}")
+        if len(found) > 1:
+            messagebox.showinfo("自動検出", "複数見つかりました。先頭を選びました:\n" + "\n".join(found), parent=self)
+
+    def _log_line(self, s):
+        self.log.configure(state="normal")
+        self.log.insert("end", s + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _save(self):
+        save_settings(dict(kind=self.v_kind.get(), host=self.v_host.get(), user=self.v_user.get(), key=self.v_key.get(),
+                           port=self.v_port.get(), hdd=self.v_hdd.get(), sys1=self.v_sys1.get(), work=self.v_work.get(),
+                           thumbkey=self.v_thumbkey.get(), scripts=self.v_scripts.get(), restart=bool(self.v_restart.get())))
+
+    def _on_close(self):
+        if self.running:
+            if not messagebox.askyesno("終了", "登録の途中です。中止して終了しますか？", parent=self):
+                return
+            self.cancel_ev.set()
+        self._save()
+        self.destroy()
+
+    # --- 対象・オプション
+    def make_target(self):
+        if self.v_kind.get() == "ssh":
+            host = self.v_host.get().strip()
+            if not host:
+                raise imp_run.RunError("nasne のアドレスを入力してください")
+            try:
+                port = int(self.v_port.get() or 22)
+            except ValueError:
+                raise imp_run.RunError("ポートは数字で入力してください")
+            return imp_target.SshTarget(host, self.v_user.get(), self.v_key.get().strip() or None, port)
+        hdd = self.v_hdd.get().strip()
+        if not hdd:
+            raise imp_run.RunError("内蔵 HDD のデータ区画 (00000015 がある場所) を選んでください")
+        return imp_target.LocalTarget(hdd, self.v_sys1.get().strip() or None)
+
+    def make_options(self):
+        o = imp_run.Options(nasne_scripts=self.v_scripts.get().strip() or None, thumb_key_file=self.v_thumbkey.get().strip() or None,
+                            work_dir=self.v_work.get().strip() or None, restart=bool(self.v_restart.get()))
+        if self.v_kind.get() == "hdd" and self.v_id.get().strip():
+            o.dtcp_id = imp_run.parse_dtcp_id(self.v_id.get())
+        return o
+
+    # --- 接続確認
+    def _check(self):
+        if self.running:
+            return
+        try:
+            target, opts = self.make_target(), self.make_options()
+        except KNOWN_ERRORS as e:
+            messagebox.showwarning("登録先", str(e), parent=self)
+            return
+        self._save()
+        self.v_conn.set("確認中…")
+        self.running = True
+        self._set_busy()
+
+        def work():
+            try:
+                self.q.put(("checked", imp_run.preflight(target, opts)))
+            except KNOWN_ERRORS as e:
+                self.q.put(("check_err", str(e)))
+            except Exception:
+                self.q.put(("check_err", traceback.format_exc(limit=3)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_check(self, r):
+        for i in self.tv_ex.get_children():
+            self.tv_ex.delete(i)
+        for path, title, start, dur in sorted(r["listing"]):
+            title = "".join(c for c in title if not "\ue000" <= c <= "\uf8ff")     # 放送の外字 (私用領域) は表示できないので除く
+            self.tv_ex.insert("", "end", values=(path, imp_db.fmt_start(start), human_dur(dur), title))
+        msg = f"接続しました。録画 {len(r['listing'])} 件、空き {human_size(r['free'])}、サムネイルの鍵 {'あり' if r['thumb'] else 'なし'}"
+        if r["busy"]:
+            msg += f"　※録画中が {len(r['busy'])} 件あります"
+        self.v_conn.set(msg)
+
+    # --- 動画
+    def _refresh_videos(self):
+        for i in self.tv.get_children():
+            self.tv.delete(i)
+        for k, j in enumerate(self.jobs):
+            self.tv.insert("", "end", iid=str(k), values=(j.program.title, os.path.basename(j.path), human_dur(j.info.duration),
+                                                         "16:9" if j.program.wide else "4:3"))
+
+    def add_videos(self, paths):
+        added = 0
+        for p in paths:
+            if any(os.path.abspath(p) == os.path.abspath(j.path) for j in self.jobs):
+                continue
+            try:
+                info = imp_media.probe(p)
+                imp_media.dr_plan(info.duration)
+            except KNOWN_ERRORS as e:
+                messagebox.showwarning("動画を追加できません", f"{os.path.basename(p)}\n{e}", parent=self)
+                continue
+            title = info.title or os.path.splitext(os.path.basename(p))[0]
+            first = self.jobs[0].program if self.jobs else None
+            prog = imp_db.Program(title=title, channel=first.channel if first else "PC取り込み",
+                                  genres=list(first.genres) if first else [("f", "f")], start=info.mtime, wide=info.wide)
+            self.jobs.append(imp_run.Job(p, prog, info))
+            added += 1
+        self._refresh_videos()
+        return added
+
+    def _add(self):
+        ps = filedialog.askopenfilenames(title="登録する動画", filetypes=VIDEO_TYPES, parent=self)
+        if ps and self.add_videos(ps):
+            last = str(len(self.jobs) - 1)
+            self.tv.selection_set(last)
+            self._edit(int(last))
+
+    def _selected(self):
+        s = self.tv.selection()
+        return int(s[0]) if s else None
+
+    def _edit(self, idx=None):
+        idx = self._selected() if idx is None else idx
+        if idx is None:
+            messagebox.showinfo("タイトル設定", "動画を選んでください", parent=self)
+            return
+
+        def apply_all(channel, genres):
+            for j in self.jobs:
+                j.program.channel, j.program.genres = channel, list(genres)
+
+        dlg = ProgramDialog(self, self.jobs[idx], apply_all)
+        self.wait_window(dlg)
+        if dlg.result is not None:
+            self.jobs[idx].program = dlg.result
+        self._refresh_videos()
+        self.tv.selection_set(str(idx))
+
+    def _remove(self):
+        idx = self._selected()
+        if idx is not None and not self.running:
+            del self.jobs[idx]
+            self._refresh_videos()
+
+    # --- 実行
+    def _set_busy(self):
+        self.b_start.configure(state="disabled" if self.running else "normal")
+        self.b_cancel.configure(state="normal" if self.running else "disabled")
+
+    def _cancel(self):
+        self.cancel_ev.set()
+        self.v_status.set("中止しています…")
+
+    def _start(self, confirm=True):
+        if self.running:
+            return
+        try:
+            target, opts = self.make_target(), self.make_options()
+            if not self.jobs:
+                raise imp_run.RunError("登録する動画を追加してください")
+            for j in self.jobs:
+                j.program = imp_db.validate(j.program)
+        except KNOWN_ERRORS as e:
+            messagebox.showwarning("登録できません", str(e), parent=self)
+            return
+        if confirm:
+            lines = [f"登録先: {target.describe()}", f"動画: {len(self.jobs)} 本"] + [f"　・{j.program.title}" for j in self.jobs[:6]]
+            if target.kind == "ssh":
+                lines.append("\n登録後に nasne を再起動します (録画・ダビング・再生中でないことを確認してください)。" if opts.restart
+                             else "\n再起動はしません。録画 DB は、次に電源を入れ直したときに反映されます。")
+            else:
+                lines.append("\nHDD に直接書き込みます。終わったら HDD を本体に戻してください。")
+            lines.append("録画 DB の控えを先に保存します。")
+            if not messagebox.askokcancel("登録を開始", "\n".join(lines), parent=self):
+                return
+        self._save()
+        self.cancel_ev.clear()
+        self.running = True
+        self._set_busy()
+        self.pb["value"] = 0
+        self.v_status.set("開始しています…")
+        jobs = list(self.jobs)
+
+        def work():
+            try:
+                res = imp_run.run(target, jobs, opts, log=lambda s: self.q.put(("log", s)),
+                                  progress=lambda f, t: self.q.put(("prog", f, t)), cancel=self.cancel_ev.is_set)
+                self.q.put(("done", res))
+            except imp_run.Cancelled:
+                self.q.put(("cancelled",))
+            except KNOWN_ERRORS as e:
+                self.q.put(("error", str(e)))
+            except Exception:
+                self.q.put(("error", "想定外のエラー:\n" + traceback.format_exc(limit=4)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                k = m[0]
+                if k == "log":
+                    self._log_line(m[1])
+                elif k == "prog":
+                    self.pb["value"] = int(m[1] * 1000)
+                    self.v_status.set(f"{m[2]} ({m[1] * 100:.0f}%)")
+                elif k == "checked":
+                    self.running = False
+                    self._set_busy()
+                    self._show_check(m[1])
+                elif k == "check_err":
+                    self.running = False
+                    self._set_busy()
+                    self.v_conn.set("接続できません")
+                    self._log_line("接続確認: " + m[1])
+                    messagebox.showwarning("接続確認", m[1], parent=self)
+                elif k == "done":
+                    self.running = False
+                    self._set_busy()
+                    self.pb["value"] = 1000
+                    self.v_status.set(f"完了: {len(m[1])} 本を登録しました")
+                    self.jobs = []
+                    self._refresh_videos()
+                    self._log_line("完了:")
+                    for r in m[1]:
+                        self._log_line(f"  {r['rec_path']}  「{r['title']}」  {human_dur(r['duration'])}")
+                    self.after(300, self._check)               # 登録済みの録画の一覧を読み直す
+                    if not getattr(self, "quiet", False):
+                        messagebox.showinfo("完了", "録画として登録しました:\n" + "\n".join(f"・{r['title']}" for r in m[1])
+                                            + "\n\n公式アプリ・HBe の録画一覧に出ます (出ないときはアプリを開き直してください)。", parent=self)
+                elif k == "cancelled":
+                    self.running = False
+                    self._set_busy()
+                    self.v_status.set("中止しました (送りかけのファイルは消しました)")
+                    self._log_line("中止しました")
+                elif k == "error":
+                    self.running = False
+                    self._set_busy()
+                    self.v_status.set("失敗しました")
+                    self._log_line("エラー: " + m[1])
+                    if not getattr(self, "quiet", False):
+                        messagebox.showerror("失敗", m[1], parent=self)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+
+def main():
+    app = ImportApp()
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

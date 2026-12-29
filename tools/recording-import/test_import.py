@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""recording-import のテスト (unittest。ffmpeg と、姉妹リポジトリ SonyNasne-debian の scripts/ が要る)。
+
+    python -m unittest -v test_import        # この場所で
+
+実機・実 HDD・本物の機器 ID・サムネイル鍵は使わない。合成した DB と、乱数の ID・鍵で、擬似 HDD (一時フォルダ) に登録して
+復号まで確かめる。姉妹リポジトリが見つからないテストは skip する。
+"""
+import datetime
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "dat-decrypt"))
+sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
+import imp_db       # noqa: E402
+import imp_media    # noqa: E402
+import imp_run      # noqa: E402
+import imp_target   # noqa: E402
+import nasne_dat_decrypt as dd   # noqa: E402
+import ts_stream    # noqa: E402
+
+FAKE_ID = bytes.fromhex("0123456789")
+FAKE_KEY = "00112233445566778899aabbccddeeff"
+os.environ["NASNE_THUMB_KEY"] = FAKE_KEY
+
+try:
+    MOD = imp_db.load_module()
+except imp_db.DbError:
+    MOD = None
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def ffmpeg(*args):
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], check=True)
+
+
+def make_clip(path, seconds=4, audio=True, size="640x360"):
+    a = ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"] if audio else []
+    ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30:duration={seconds}", *a,
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", *(["-c:a", "aac"] if audio else ["-an"]), path)
+
+
+def make_hdd(root, gens=(2, 1)):
+    """合成した録画 DB (録画 0 件) だけを持つ、擬似の内蔵 HDD を作る。"""
+    d = os.path.join(root, imp_target.ROOT_DIR, imp_db.BUCKET)
+    os.makedirs(d)
+    xml = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           b'<pvr_db_manage format_version="1"><magic>7bfa748e</magic><cont_inf_tbl/></pvr_db_manage>\n')
+    for face in (0, 1):
+        with open(os.path.join(d, imp_db.FACE_DB[face]), "wb") as f:
+            f.write(MOD.build(xml, level=9, pad=imp_db.DB_SIZE))
+        with open(os.path.join(d, imp_db.FACE_GEN[face]), "wb") as f:
+            f.write(b"\0\0\0\0" + gens[face].to_bytes(4, "little"))
+    return root
+
+
+def tree_hash(root):
+    h = hashlib.md5()
+    for dp, dn, fn in sorted(os.walk(root)):
+        dn.sort()
+        for n in sorted(fn):
+            h.update(os.path.relpath(os.path.join(dp, n), root).encode())
+            with open(os.path.join(dp, n), "rb") as f:
+                h.update(f.read())
+    return h.hexdigest()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="imp-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+
+# --------------------------------------------------------------------------- 部品
+
+class TestPure(Base):
+    def test_fit_keeps_aspect_and_is_even(self):
+        self.assertEqual(imp_media.fit(16 / 9, 1440, 1080, 4 / 3), (1440, 1080))
+        self.assertEqual(imp_media.fit(16 / 9, 704, 480, 40 / 33), (704, 480))
+        w, h = imp_media.fit(4 / 3, 1440, 1080, 4 / 3)
+        self.assertEqual((w, h), (1080, 1080))
+        self.assertEqual(imp_media.fit(4 / 3, 704, 480, 40 / 33), (528, 480))
+        for dar in (1.0, 0.5625, 2.39, 21 / 9):                       # 縦長・シネスコでも収まり、偶数
+            for box in ((1440, 1080, 4 / 3), (704, 480, 40 / 33)):
+                w, h = imp_media.fit(dar, *box)
+                self.assertTrue(w % 2 == 0 and h % 2 == 0 and 2 <= w <= box[0] and 2 <= h <= box[1], (dar, box, w, h))
+
+    def test_dr_plan_lowers_bitrate_for_long_videos(self):
+        self.assertEqual(imp_media.dr_plan(600)["mux"], 12_000_000)
+        mux = imp_media.dr_plan(60 * 60)["mux"]
+        self.assertLess(mux, 12_000_000)
+        self.assertLessEqual(mux / 8 * 3600 * 192 / 188, imp_media.SPLIT_SIZE)
+        with self.assertRaises(imp_media.MediaError):
+            imp_media.dr_plan(4 * 3600)
+
+    def test_start_time_is_jst(self):
+        t = imp_db.parse_start("2026-12-29 20:00")
+        self.assertEqual(t, int(datetime.datetime(2026, 12, 29, 11, 0, tzinfo=datetime.timezone.utc).timestamp()))
+        self.assertEqual(imp_db.fmt_start(t), "2026-12-29 20:00")
+        self.assertEqual(imp_db.parse_start("2026/12/29 20:00:30"), t + 30)
+        with self.assertRaises(ValueError):
+            imp_db.parse_start("明日の夜")
+
+    def test_validate(self):
+        P = imp_db.Program
+        with self.assertRaises(ValueError):
+            imp_db.validate(P(title="  "))
+        with self.assertRaises(ValueError):
+            imp_db.validate(P(title="a", genres=[("1", "f")] * 4))
+        with self.assertRaises(ValueError):
+            imp_db.validate(P(title="a", genres=[("zz", "f")]))
+        with self.assertRaises(ValueError):
+            imp_db.validate(P(title="a", details=[("x", "y")] * 9))
+        p = imp_db.validate(P(title="題\x00名\n二行目", short="a\x0bb", details=[("", "本文"), ("", "")], channel=""))
+        self.assertEqual((p.title, p.short, p.channel, p.details), ("題名 二行目", "ab", "PC取り込み", [("番組内容", "本文")]))
+        self.assertEqual(len(imp_db.validate(P(title="x" * 500)).title), imp_db.LIMITS["title"])
+
+    def test_dtcp_id_parse(self):
+        self.assertEqual(imp_run.parse_dtcp_id("01:23-45 67 89"), FAKE_ID)
+        with self.assertRaises(imp_run.RunError):
+            imp_run.parse_dtcp_id("0123")
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg が無い")
+class TestTsStream(Base):
+    def test_equals_two_step_tools(self):
+        """ts_stream は、fix_ts → mimic_ts --flip-adts を順に掛けたものとバイト一致する (docs/62 §13)。"""
+        clip = os.path.join(self.tmp, "c.mp4")
+        make_clip(clip, 5)
+        info = imp_media.probe(clip)
+        raw = os.path.join(self.tmp, "raw.ts")
+        imp_media.run_ffmpeg(imp_media.build_cmd(info, "mobile", raw), info.duration)
+        idx = os.path.join(HERE, "..", "recording-index")
+        a, b, c = (os.path.join(self.tmp, n) for n in ("a.ts", "b.ts", "c.ts"))
+        subprocess.run([sys.executable, "-I", os.path.join(idx, "fix_ts.py"), raw, a, "mobile"], check=True, capture_output=True)
+        subprocess.run([sys.executable, "-I", os.path.join(idx, "mimic_ts.py"), a, b, "mobile", "--flip-adts"], check=True, capture_output=True)
+        r = ts_stream.process(raw, c, "mobile")
+        with open(b, "rb") as f1, open(c, "rb") as f2:
+            self.assertEqual(f1.read(), f2.read())
+        self.assertGreater(r["adts"], 100)
+
+    def test_rejects_garbage(self):
+        bad = os.path.join(self.tmp, "bad.ts")
+        with open(bad, "wb") as f:
+            f.write(b"\x00" * 188 * 4)
+        with self.assertRaises(ts_stream.TsError):
+            ts_stream.process(bad, os.path.join(self.tmp, "o.ts"), "dr")
+
+
+# --------------------------------------------------------------------------- DB
+
+@unittest.skipIf(MOD is None, "SonyNasne-debian の scripts/ が見つからない")
+class TestDb(Base):
+    def test_roundtrip_and_new_face(self):
+        root = make_hdd(self.tmp)
+        t = imp_target.LocalTarget(root)
+        t.check()
+        db = imp_db.BucketDb.load(t, MOD)
+        self.assertEqual((db.gens, db.newest, db.entries()), ([2, 1], 0, []))
+        prog = imp_db.validate(imp_db.Program(title="試験", short="概要", details=[("出演者", "A")], genres=[("3", "f")]))
+        e = imp_db.make_entry(prog, "00/00", db.next_cont_id(1000), db.next_evt_id(), 1798545600,
+                              dict(size=192, index=1884, dur=10), dict(size=192, index=1672, dur=10), 0)
+        db.add(e)
+        face, dbb, gen = db.serialize()
+        self.assertEqual((face, gen), (1, b"\0\0\0\0" + (3).to_bytes(4, "little")))        # 古い面に、世代 +1
+        xml, ok, _ = MOD.parse(dbb)
+        self.assertTrue(ok)
+        again = ET.fromstring(xml)
+        self.assertEqual(imp_db.xml_bytes(again), xml)
+        got = again.find("cont_inf_tbl/cont_inf")
+        self.assertEqual(got.findtext("evt_inf_tbl/evt_inf/evt_name"), "試験")
+        self.assertEqual(got.findtext("rec_path"), "00/00")
+
+    def test_ids_do_not_collide(self):
+        t = imp_target.LocalTarget(make_hdd(self.tmp))
+        db = imp_db.BucketDb.load(t, MOD)
+        prog = imp_db.validate(imp_db.Program(title="x"))
+        seen_c, seen_e, seen_g = set(), set(), set()
+        for _ in range(5):
+            g = db.next_group()
+            cid, eid = db.next_cont_id(1798545600), db.next_evt_id()
+            self.assertNotIn(cid, seen_c); self.assertNotIn(eid, seen_e); self.assertNotIn(g, seen_g)
+            seen_c.add(cid); seen_e.add(eid); seen_g.add(g)
+            db.add(imp_db.make_entry(prog, f"00/{g}", cid, eid, 1798545600, dict(size=1, index=1, dur=1), dict(size=1, index=1, dur=1), 0))
+        self.assertEqual(sorted(seen_g), ["00", "01", "02", "03", "04"])
+        self.assertEqual(db.next_group(["09"]), "10")                 # ディスク上に残るフォルダも避ける
+
+    def test_check_fit_rejects_full_db(self):
+        t = imp_target.LocalTarget(make_hdd(self.tmp))
+        db = imp_db.BucketDb.load(t, MOD)
+        db.check_fit([imp_db.validate(imp_db.Program(title="x"))] * 3)
+        import random
+        rnd = random.Random(1)
+        big = imp_db.validate(imp_db.Program(title="t", details=[("見出し", "".join(chr(rnd.randrange(0x4e00, 0x9fff)) for _ in range(2000)))] * 8))
+        with self.assertRaises(imp_db.DbError):                       # 圧縮の効かない最大長の詳細を詰めた録画を何本も
+            db.check_fit([big] * 40)
+
+    def test_refuses_unknown_format(self):
+        root = make_hdd(self.tmp)
+        d = os.path.join(root, imp_target.ROOT_DIR, imp_db.BUCKET)
+        odd = b'<?xml version="1.0"?>\n<pvr_db_manage><magic>7bfa748e</magic><cont_inf_tbl></cont_inf_tbl></pvr_db_manage>'
+        with open(os.path.join(d, imp_db.FACE_DB[0]), "wb") as f:
+            f.write(MOD.build(odd, level=9, pad=imp_db.DB_SIZE))
+        with self.assertRaises(imp_db.DbError):
+            imp_db.BucketDb.load(imp_target.LocalTarget(root), MOD)
+
+
+# --------------------------------------------------------------------------- 通し (擬似 HDD)
+
+@unittest.skipUnless(HAVE_FFMPEG and MOD is not None, "ffmpeg か SonyNasne-debian が無い")
+class TestEndToEnd(Base):
+    def opts(self, **kw):
+        return imp_run.Options(dtcp_id=FAKE_ID, work_dir=self.tmp, backup_dir=os.path.join(self.tmp, "bk"), **kw)
+
+    def job(self, name="c.mp4", seconds=4, audio=True, title="通し試験", **kw):
+        p = os.path.join(self.tmp, name)
+        make_clip(p, seconds, audio, **({"size": kw.pop("size")} if "size" in kw else {}))
+        info = imp_media.probe(p)
+        return imp_run.Job(p, imp_db.Program(title=title, short="概要", details=[("番組内容", "詳細"), ("出演者", "誰か")],
+                                             genres=[("7", "f")], start=imp_db.parse_start("2026-12-29 20:00"), wide=info.wide), info)
+
+    def hdd(self):
+        self.root = make_hdd(os.path.join(self.tmp, "hdd"))
+        return imp_target.LocalTarget(self.root)
+
+    def decrypt(self, group, q):
+        path = os.path.join(self.root, imp_target.ROOT_DIR, "00", group, q, "0000", "000.dat")
+        out = os.path.join(self.tmp, f"dec_{group}_{q}.ts")
+        with open(out, "wb") as o:
+            dd.decrypt_file(path, o, dd.base_key(FAKE_ID), fb=None, strip_ts=True)
+        return out
+
+    def probe(self, ts):
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", ts], capture_output=True, text=True)
+        return sorted(r.stdout.split())
+
+    def test_register_and_decrypt(self):
+        t = self.hdd()
+        logs = []
+        res = imp_run.run(t, [self.job(), self.job("d.mp4", audio=False, title="無音の動画")], self.opts(), log=logs.append)
+        self.assertEqual([r["rec_path"] for r in res], ["00/00", "00/01"])
+        d = os.path.join(self.root, imp_target.ROOT_DIR, "00")
+        names = sorted(os.listdir(os.path.join(d, "00")))
+        self.assertEqual(names, ["0000", "0001", "0004", "ffffffff.dat"])
+        db = imp_db.BucketDb.load(t, MOD)
+        self.assertEqual(db.gens, [2, 3])
+        titles = [x[1] for x in db.listing()]
+        self.assertEqual(titles, ["通し試験", "無音の動画"])
+        # 本体: 復号でき、DR は MPEG-2 1440x1080、モバイルは H.264 720x480、どちらも音声 (無音の動画にも) がある
+        for g in ("00", "01"):
+            dr, mo = self.decrypt(g, "0001"), self.decrypt(g, "0004")
+            for ts, video in ((dr, "mpeg2video,1440,1080"), (mo, "h264,720,480")):
+                streams = self.probe(ts)
+                self.assertTrue(any(x.startswith(video) for x in streams), streams)
+                self.assertTrue(any(x.startswith("aac") for x in streams), streams)
+            r = subprocess.run(["ffmpeg", "-v", "error", "-i", dr, "-f", "null", "-"], capture_output=True, text=True)
+            self.assertEqual(r.stderr.strip(), "")
+            # 公式アプリで音を出すのに要る ADTS の ID ビットが立っている
+            with open(mo, "rb") as f:
+                data = f.read()
+            n_bad = 0
+            for off in range(0, len(data), 188):
+                if ((data[off + 1] & 0x1F) << 8 | data[off + 2]) == 0x110 and data[off + 1] & 0x40:
+                    o = off + 4 + (1 + data[off + 4] if data[off + 3] & 0x20 else 0)
+                    o += 9 + data[o + 8]
+                    if data[o] == 0xFF and not data[o + 1] & 0x08:
+                        n_bad += 1
+            self.assertEqual(n_bad, 0)
+        # DB エントリの値
+        e = [c for c in db.entries() if c.findtext("rec_path") == "00/00"][0]
+        self.assertEqual(e.findtext("evt_inf_tbl/evt_inf/evt_name"), "通し試験")
+        self.assertEqual(e.findtext("r_start"), str(imp_db.parse_start("2026-12-29 20:00")))
+        self.assertGreater(int(e.findtext("thumb_size")), 0)
+        self.assertTrue(os.path.isfile(os.path.join(d, "00", "0000", "0001", "002.dat")))
+        body = os.path.join(d, "00", "0001", "0000", "000.dat")
+        self.assertEqual(int(e.findtext("st_c_size1")), os.path.getsize(body))
+        # ffffffff.dat はそのグループ 1 件だけの DB
+        with open(os.path.join(d, "00", "ffffffff.dat"), "rb") as f:
+            ff, ok, _ = MOD.parse(f.read())
+        self.assertTrue(ok)
+        self.assertEqual(len(ET.fromstring(ff).find("cont_inf_tbl")), 1)
+        # 控えが取れている
+        bk = os.path.join(self.tmp, "bk")
+        self.assertEqual(len(os.listdir(os.path.join(bk, os.listdir(bk)[0], "00"))), 4)
+
+    def test_second_run_adds_after_first(self):
+        t = self.hdd()
+        imp_run.run(t, [self.job()], self.opts(), log=lambda s: None)
+        res = imp_run.run(t, [self.job(title="二回目")], self.opts(), log=lambda s: None)
+        self.assertEqual(res[0]["rec_path"], "00/01")
+        self.assertEqual([x[1] for x in imp_db.BucketDb.load(t, MOD).listing()], ["通し試験", "二回目"])
+
+    def test_no_thumbnail_key(self):
+        t = self.hdd()
+        os.environ.pop("NASNE_THUMB_KEY")
+        try:
+            saved = imp_run.nt.DART_REL
+            imp_run.nt.DART_REL = os.path.join(self.tmp, "none.dart")
+            imp_run.run(t, [self.job()], self.opts(), log=lambda s: None)
+        finally:
+            imp_run.nt.DART_REL = saved
+            os.environ["NASNE_THUMB_KEY"] = FAKE_KEY
+        e = imp_db.BucketDb.load(t, MOD).entries()[0]
+        self.assertEqual(e.findtext("thumb_size"), "0")
+        self.assertFalse(os.path.exists(os.path.join(self.root, imp_target.ROOT_DIR, "00", "00", "0000")))
+
+    def test_failure_before_db_leaves_nothing(self):
+        self.hdd()
+        before = tree_hash(self.root)
+
+        class BadMd5(imp_target.LocalTarget):
+            def md5s(self, rels, cancel=None):
+                return {r: "0" * 32 for r in rels}
+
+        with self.assertRaises(imp_run.RunError):
+            imp_run.run(BadMd5(self.root), [self.job()], self.opts(), log=lambda s: None)
+        self.assertEqual(tree_hash(self.root), before)                 # 送りかけは消え、DB は無傷
+        self.assertEqual(os.listdir(self.tmp).count("hdd"), 1)
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])     # 作業フォルダも消える
+
+    def test_cancel_after_upload_leaves_nothing(self):
+        self.hdd()
+        before = tree_hash(self.root)
+        flag = []
+
+        class CancelLate(imp_target.LocalTarget):
+            def md5s(self, rels, cancel=None):
+                flag.append(1)
+                return super().md5s(rels, cancel)
+
+        with self.assertRaises(imp_run.Cancelled):
+            imp_run.run(CancelLate(self.root), [self.job()], self.opts(), log=lambda s: None, cancel=lambda: bool(flag))
+        self.assertEqual(tree_hash(self.root), before)
+
+    def test_db_changed_during_run_is_merged(self):
+        """変換している間に本体 (FW) が DB を書き換えた場合は、読み直して足す。"""
+        self.hdd()
+        root = self.root
+
+        class Bump(imp_target.LocalTarget):
+            def put_tree(self, *a, **k):
+                super().put_tree(*a, **k)
+                db = imp_db.BucketDb.load(self, MOD)               # FW が再生記録などで DB を書き直した想定
+                face, dbb, gen = db.serialize()
+                self.write(f"00/{imp_db.FACE_DB[face]}", dbb)
+                self.write(f"00/{imp_db.FACE_GEN[face]}", gen)
+
+        imp_run.run(Bump(root), [self.job()], self.opts(), log=lambda s: None)
+        db = imp_db.BucketDb.load(imp_target.LocalTarget(root), MOD)
+        self.assertEqual([x[1] for x in db.listing()], ["通し試験"])
+        self.assertEqual(max(db.gens), 4)                              # 2,1 → (FW) 3 → (取り込み) 4
+
+    def test_refuses_too_long(self):
+        t = self.hdd()
+        j = self.job()
+        j.info.duration = 4 * 3600
+        with self.assertRaises(imp_media.MediaError):
+            imp_run.run(t, [j], self.opts(), log=lambda s: None)
+        self.assertEqual(imp_db.BucketDb.load(t, MOD).entries(), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

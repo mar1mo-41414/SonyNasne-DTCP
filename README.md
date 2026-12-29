@@ -23,6 +23,7 @@ SIE(旧SCE)製ネットワークレコーダー **nasne CECH-ZNR2J** の **録�
 - 「復号に必要な鍵だけ実機から抜いて PC で復号する」形は成立する。必要なのは機器 ID (5 バイト、基板裏面のシール) だけで、実機の起動もチップも要らない([docs/58](docs/58_dat_key_derivation_and_pc_decrypt.md))。復号できない録画の例が残っており、未確認事項は docs/58 §4 にある
 - `.dat` 側の解析(実機チップを復号オラクルとして使う方式を含む)の記録は docs/02〜04 が正本
 - 既存録画の取り出しには **DTCP-IP 経由の経路**が使える。正規の資格情報ペアを用意すれば、公式 FW の録画を AKE 経由で復号済み TS として取得できる(DR 録画・3倍録画のどちらも対象)。ツールは [tools/dtcpip-rescue](tools/dtcpip-rescue/)、記録は [docs/48](docs/48_dtcpip_rescue_pipeline.md)・[docs/49](docs/49_dtcpip_rescue_tool_and_windows.md)
+- 逆方向もできる。**任意の動画を、公式 FW の nasne の録画として登録**できる(録画 DB への登録、本体の暗号化、時刻シークの索引、サムネイル、番組情報)。登録した録画は公式アプリ・HBe の一覧に並び、再生・音声・シークまで確認済み。sshd を入れた nasne か、PC にマウントした内蔵 HDD を対象に、番組名・番組情報を入力して登録する GUI が [tools/recording-import](tools/recording-import/)([docs/62](docs/62_arbitrary_video_recording_import.md))
 
 ## ドキュメント
 
@@ -42,7 +43,7 @@ DTCP-IP 救出経路は、tsukumijima 氏の [pydtcpip](https://github.com/tsuku
 
 - 対象は、**自分で所有する実機と、自分で録画した録画のみ**です。
 - Sony のファームウェア本体、バイナリ、SPI フラッシュの内容は含まれません。解析対象の入手は各自の実機・公開ソースから。
-- 派生ツールは tools/ に収録します(現在は DTCP-IP 救出ツール [tools/dtcpip-rescue](tools/dtcpip-rescue/))。
+- 派生ツールは tools/ に収録します([tools/dtcpip-rescue](tools/dtcpip-rescue/)、[tools/dat-decrypt](tools/dat-decrypt/)、[tools/recording-import](tools/recording-import/) など)。
 - nasne、PlayStation、B-CAS 等は各社の商標です。本プロジェクトは SIE、各社とは無関係です。
 
 ## 支援について
