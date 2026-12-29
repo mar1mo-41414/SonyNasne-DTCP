@@ -146,12 +146,15 @@ def estimate(duration):
 
 # --------------------------------------------------------------------------- ffmpeg
 
-MPEGTS = ["-streamid", "0:256", "-streamid", "1:272", "-mpegts_pmt_start_pid", "0x1f0",
-          "-mpegts_service_id", "0xde00", "-mpegts_transport_stream_id", "0x7880"]
+def mpegts_args(station=None):
+    """TS の PID と、PAT のサービス ID・TS ID。放送局を指定しなければ、実録画 (NHK 総合) と同じ 0xDE00 / 0x7880。"""
+    svc, ts = (station.svc_id, station.ts_id) if station is not None else (0xDE00, 0x7880)
+    return ["-streamid", "0:256", "-streamid", "1:272", "-mpegts_pmt_start_pid", "0x1f0",
+            "-mpegts_service_id", f"0x{svc:04x}", "-mpegts_transport_stream_id", f"0x{ts:04x}"]
 
 
-def build_cmd(info, kind, out_ts, plan=None):
-    """ffmpeg のコマンドを作る。kind: 'dr' | 'mobile'。"""
+def build_cmd(info, kind, out_ts, plan=None, station=None):
+    """ffmpeg のコマンドを作る。kind: 'dr' | 'mobile'。station: 放送局 (imp_db.Station)。"""
     if kind == "dr":
         w, h = fit(info.dar, 1440, 1080, 4 / 3)
         vf = (f"scale={w}:{h}:flags=lanczos,pad=1440:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=4/3,"
@@ -173,7 +176,7 @@ def build_cmd(info, kind, out_ts, plan=None):
     else:
         maps = ["-map", "0:v:0", "-map", "0:a:0"]
     cmd += maps + ["-vf", vf] + venc + ["-c:a", "aac", "-b:a", str(aud), "-ar", "48000", "-ac", "2"]
-    cmd += ["-t", f"{info.duration:.3f}", "-f", "mpegts", "-muxrate", str(mux)] + MPEGTS + [out_ts]
+    cmd += ["-t", f"{info.duration:.3f}", "-f", "mpegts", "-muxrate", str(mux)] + mpegts_args(station) + [out_ts]
     return cmd
 
 
@@ -203,13 +206,15 @@ def run_ffmpeg(cmd, duration, progress=None, cancel=None):
     errf.close()
 
 
-def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None):
+def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=None):
     """動画から、公式アプリで音が出る形の 188 バイト TS を作る (ffmpeg → PMT 差し替え + ADTS ID)。"""
     raw = out_ts + ".raw"
+    program = station.svc_id if station is not None else ts_stream.fix_ts.PROGRAM
     try:
-        run_ffmpeg(build_cmd(info, kind, raw, plan), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel)
+        run_ffmpeg(build_cmd(info, kind, raw, plan, station), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel)
         try:
-            ts_stream.process(raw, out_ts, kind, progress=(lambda a, b: progress(0.9 + 0.1 * a / b)) if progress else None, cancel=cancel)
+            ts_stream.process(raw, out_ts, kind, progress=(lambda a, b: progress(0.9 + 0.1 * a / b)) if progress else None, cancel=cancel,
+                              program=program)
         except InterruptedError:
             raise Cancelled("中止しました")
     finally:

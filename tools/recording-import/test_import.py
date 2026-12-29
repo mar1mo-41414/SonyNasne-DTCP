@@ -26,6 +26,7 @@ import imp_run      # noqa: E402
 import imp_target   # noqa: E402
 import nasne_dat_decrypt as dd   # noqa: E402
 import ts_stream    # noqa: E402
+import fix_ts       # noqa: E402
 
 FAKE_ID = bytes.fromhex("0123456789")
 FAKE_KEY = "00112233445566778899aabbccddeeff"
@@ -135,6 +136,56 @@ class TestPure(Base):
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg が無い")
+class TestStation(Base):
+    E = imp_db.Station(0x7881, 0x7881, 0xDE08, 21, 2, "ＮＨＫＥテレ１・試験")
+    J = imp_db.Station(0x7C8F, 0x7C8F, 0xDC78, 111, 11, "Ｊ：ＣＯＭチャンネル")
+
+    def test_label_and_validate(self):
+        self.assertEqual(self.E.label(), "021  ＮＨＫＥテレ１・試験")
+        self.assertEqual(imp_db.validate(imp_db.Program(title="t", station=self.E)).station, self.E)
+        self.assertIsNone(imp_db.validate(imp_db.Program(title="t")).station)
+        for bad in (imp_db.Station(1, 2, 0x10000, 21, 2), imp_db.Station(1, 2, 3, 0, 2), imp_db.Station(1, 2, 3, 21, 13), "x"):
+            with self.assertRaises(ValueError):
+                imp_db.validate(imp_db.Program(title="t", station=bad))
+
+    def test_entry_fields(self):
+        dr = mo = {"size": 1, "index": 1, "dur": 1}
+        for st, want in ((None, ("7880", "7880", "de00", "31", "3")), (self.J, ("7c8f", "7c8f", "dc78", "111", "11"))):
+            ci = imp_db.make_entry(imp_db.validate(imp_db.Program(title="t", station=st)), "00/00", "1", 1, 1000, dr, mo, 0)
+            self.assertEqual(tuple(ci.findtext(t) for t in ("nw_id", "ts_id", "svc_id", "ch_no", "one_touch")), want)
+
+    def test_from_db_and_merge(self):
+        class Fake:
+            def entries(self):
+                out = []
+                for st, name in ((TestStation.E, "ＮＨＫＥテレ１・試験"), (TestStation.J, "Ｊ：ＣＯＭチャンネル"),
+                                 (imp_db.DEFAULT_STATION, "PC取り込み"), (imp_db.DEFAULT_STATION, "ＮＨＫ総合１・試験")):
+                    ci = ET.fromstring("<cont_inf/>")
+                    for tag, v in (("nw_id", f"{st.nw_id:x}"), ("ts_id", f"{st.ts_id:x}"), ("svc_id", f"{st.svc_id:x}"),
+                                   ("ch_no", st.ch_no), ("one_touch", st.one_touch), ("ch_name", name)):
+                        ET.SubElement(ci, tag).text = str(v)
+                    out.append(ci)
+                return out
+        got = imp_db.stations_from_db(Fake())
+        self.assertEqual([s.ch_no for s in got], [21, 31, 111])
+        self.assertEqual(got[1].name, "ＮＨＫ総合１・試験")                       # 取り込みの名前 (PC取り込み) より、実際の局名を選ぶ
+        api = [imp_db.Station(0x7881, 0x7881, 0xDE08, 21, 0, "ＮＨＫＥテレ１・試験"), imp_db.Station(0x7C82, 0x7C82, 0xDC10, 11, 1, "試験放送")]
+        m = imp_db.merge_stations(api, got)
+        self.assertEqual([(s.ch_no, s.one_touch) for s in m], [(11, 1), (21, 2), (31, 3), (111, 11)])      # 一覧の局に、録画 DB の実際のキー
+        self.assertEqual(imp_run.pick_station(m, 21).svc_id, 0xDE08)
+        with self.assertRaises(imp_run.RunError):
+            imp_run.pick_station(m, 99)
+
+    def test_ts_ids_follow_station(self):
+        a = imp_media.mpegts_args(None)
+        self.assertEqual((a[a.index("-mpegts_service_id") + 1], a[a.index("-mpegts_transport_stream_id") + 1]), ("0xde00", "0x7880"))
+        a = imp_media.mpegts_args(self.E)
+        self.assertEqual((a[a.index("-mpegts_service_id") + 1], a[a.index("-mpegts_transport_stream_id") + 1]), ("0xde08", "0x7881"))
+        self.assertEqual(fix_ts.build_pmt("dr")[3:5], b"\xde\x00")                      # 従来と同じ
+        self.assertEqual(fix_ts.build_pmt("dr", program=0xDE08)[3:5], b"\xde\x08")
+        self.assertEqual(fix_ts.build_pmt("mobile", program=0xDC78)[3:5], b"\xdc\x78")
+
+
 class TestTsStream(Base):
     def test_equals_two_step_tools(self):
         """ts_stream は、fix_ts → mimic_ts --flip-adts を順に掛けたものとバイト一致する (docs/62 §13)。"""
@@ -358,6 +409,40 @@ class TestEndToEnd(Base):
         # 控えが取れている
         bk = os.path.join(self.tmp, "bk")
         self.assertEqual(len(os.listdir(os.path.join(bk, os.listdir(bk)[0], "00"))), 4)
+
+    @staticmethod
+    def ts_ids(path):
+        """TS の最初の PAT と PMT から、(TS ID, PAT のプログラム番号, PMT のプログラム番号) を読む。"""
+        with open(path, "rb") as f:
+            data = f.read(188 * 4000)
+        pat = pmt = None
+        for off in range(0, len(data), 188):
+            pid = (data[off + 1] & 0x1F) << 8 | data[off + 2]
+            if not data[off + 1] & 0x40:
+                continue
+            sec = off + 5 + data[off + 4]
+            if pid == 0 and pat is None:
+                pat = (int.from_bytes(data[sec + 3:sec + 5], "big"), int.from_bytes(data[sec + 8:sec + 10], "big"))
+            elif pid == 0x1F0 and pmt is None:
+                pmt = int.from_bytes(data[sec + 3:sec + 5], "big")
+        return pat[0], pat[1], pmt
+
+    def test_register_with_station(self):
+        t = self.hdd()
+        st = TestStation.E
+        j1 = self.job(title="局を指定")
+        j1.program.station, j1.program.channel = st, st.name
+        j2 = self.job("d.mp4", title="局を指定しない")
+        imp_run.run(t, [j1, j2], self.opts(), log=lambda s: None)
+        db = imp_db.BucketDb.load(t, MOD)
+        by = {c.findtext("rec_path"): c for c in db.entries()}
+        got = lambda ci: tuple(ci.findtext(x) for x in ("nw_id", "ts_id", "svc_id", "ch_no", "one_touch", "ch_name"))
+        self.assertEqual(got(by["00/00"]), ("7881", "7881", "de08", "21", "2", st.name))
+        self.assertEqual(got(by["00/01"]), ("7880", "7880", "de00", "31", "3", "PC取り込み"))
+        # 本体の PAT / PMT も、DB と同じ局の値になっている (両方の画質)
+        for g, want in (("00", (0x7881, 0xDE08, 0xDE08)), ("01", (0x7880, 0xDE00, 0xDE00))):
+            for q in ("0001", "0004"):
+                self.assertEqual(self.ts_ids(self.decrypt(g, q)), want, (g, q))
 
     def test_register_split_body(self):
         """DR の本体が 2 ファイルに分かれる録画 (分割の大きさを小さくして試す)。"""

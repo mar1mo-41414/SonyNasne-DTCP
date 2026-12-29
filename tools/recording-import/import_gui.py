@@ -32,6 +32,7 @@ import nasne_thumb  # noqa: E402
 
 SETTINGS = os.path.join(imp_target.DATA_DIR, "gui_settings.json")
 GENRE_NONE = "(なし)"
+STATION_NONE = "指定しない (031 として登録)"
 GENRE_ITEMS = [GENRE_NONE] + [f"{v}" for k, v in imp_db.GENRES.items()]
 GENRE_BY_LABEL = {v: k for k, v in imp_db.GENRES.items()}
 KNOWN_ERRORS = (imp_run.RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, ValueError)
@@ -87,7 +88,7 @@ def detect_disks():
 class ProgramDialog(tk.Toplevel):
     """動画 1 本の、番組名・番組情報を入力する画面。OK すると self.result に Program が入る。"""
 
-    def __init__(self, parent, job, apply_all=None):
+    def __init__(self, parent, job, apply_all=None, stations=()):
         super().__init__(parent)
         self.title("タイトル設定 — 番組名・番組情報")
         self.transient(parent)
@@ -165,6 +166,22 @@ class ProgramDialog(tk.Toplevel):
             self.v_gn.append(v)
         r += 1
 
+        ttk.Label(body, text="放送局").grid(row=r, column=0, sticky="e", pady=3)
+        self.st_items = [None] + list(stations)
+        if p.station is not None and not any(s.ids() == p.station.ids() for s in stations):
+            self.st_items.append(p.station)                    # 接続確認の前でも、設定済みの局は選んだまま残す
+        self.v_st = tk.StringVar()
+        self.cb_st = ttk.Combobox(body, textvariable=self.v_st, state="readonly", width=34,
+                                  values=[STATION_NONE] + [s.label() for s in self.st_items[1:]])
+        self.cb_st.grid(row=r, column=1, sticky="w", pady=3)
+        k = next((i for i, s in enumerate(self.st_items) if s is not None and p.station is not None and s.ids() == p.station.ids()), 0)
+        self.cb_st.current(k)
+        self._st_prev = self.st_items[k].name if k else ""
+        self.cb_st.bind("<<ComboboxSelected>>", self._on_station)
+        ttk.Label(body, text="本体のチャンネル一覧から選びます" if stations else "登録先を「接続確認」すると選べます",
+                  foreground="#666").grid(row=r, column=2, sticky="w")
+        r += 1
+
         ttk.Label(body, text="チャンネル名").grid(row=r, column=0, sticky="e", pady=3)
         self.v_ch = tk.StringVar(value=p.channel)
         ttk.Entry(body, textvariable=self.v_ch, width=24).grid(row=r, column=1, sticky="w", pady=3)
@@ -192,7 +209,7 @@ class ProgramDialog(tk.Toplevel):
         bf = ttk.Frame(self)
         bf.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
         if apply_all:
-            ttk.Button(bf, text="チャンネル名とジャンルを全動画に適用", command=self._apply_all).pack(side="left")
+            ttk.Button(bf, text="放送局・チャンネル名・ジャンルを全動画に適用", command=self._apply_all).pack(side="left")
         ttk.Button(bf, text="キャンセル", command=self.destroy).pack(side="right")
         ttk.Button(bf, text="OK", command=self._ok, default="active").pack(side="right", padx=6)
         self.bind("<Escape>", lambda e: self.destroy())
@@ -249,11 +266,23 @@ class ProgramDialog(tk.Toplevel):
     def _genres(self):
         return [(GENRE_BY_LABEL[v.get()], "f") for v in self.v_gn if v.get() in GENRE_BY_LABEL]
 
+    def _station(self):
+        return self.st_items[max(0, self.cb_st.current())]
+
+    def _on_station(self, _e=None):
+        """局を選んだら、チャンネル名を局名にする (名前を自分で変えていたら、そのまま)。"""
+        st = self._station()
+        name = self.v_ch.get().strip()
+        if not name or name in (self._st_prev, "PC取り込み"):
+            self.v_ch.set(st.name if st is not None and st.name else "PC取り込み")
+        self._st_prev = st.name if st is not None else ""
+
     def _program(self):
         rows = [tuple(x) for x in self.rows]               # 入力欄だけにある内容は「追加」されるまで入れない (_ok で確認する)
         return imp_db.validate(imp_db.Program(
             title=self.v_title.get(), short=self.t_short.get("1.0", "end"), details=rows, genres=self._genres(),
-            channel=self.v_ch.get(), start=imp_db.parse_start(self.v_start.get()), wide=bool(self.v_wide.get())))
+            channel=self.v_ch.get(), start=imp_db.parse_start(self.v_start.get()), wide=bool(self.v_wide.get()),
+            station=self._station()))
 
     def _ok(self):
         n, b = self._fields()
@@ -273,8 +302,8 @@ class ProgramDialog(tk.Toplevel):
         except ValueError as e:
             messagebox.showwarning("入力を確認してください", str(e), parent=self)
             return
-        self.apply_all(prog.channel, prog.genres)
-        messagebox.showinfo("適用", "他の動画にも、チャンネル名とジャンルを適用しました", parent=self)
+        self.apply_all(prog.channel, prog.genres, prog.station)
+        messagebox.showinfo("適用", "他の動画にも、放送局・チャンネル名・ジャンルを適用しました", parent=self)
 
 
 # --------------------------------------------------------------------------- 本体の画面
@@ -289,6 +318,7 @@ class ImportApp(tk.Tk):
         self.cancel_ev = threading.Event()
         self.running = False
         self.jobs = []                                     # imp_run.Job
+        self.stations = []                                 # 接続確認で得た、選べる放送局 (imp_db.Station)
         st = load_settings()
         self.v_kind = tk.StringVar(value=st.get("kind", "ssh"))
         self.v_host = tk.StringVar(value=st.get("host", ""))
@@ -528,6 +558,7 @@ class ImportApp(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _show_check(self, r):
+        self.stations = list(r.get("stations") or [])
         for i in self.tv_ex.get_children():
             self.tv_ex.delete(i)
         for path, title, start, dur in sorted(r["listing"]):
@@ -560,7 +591,8 @@ class ImportApp(tk.Tk):
             title = info.title or os.path.splitext(os.path.basename(p))[0]
             first = self.jobs[0].program if self.jobs else None
             prog = imp_db.Program(title=title, channel=first.channel if first else "PC取り込み",
-                                  genres=list(first.genres) if first else [("f", "f")], start=info.mtime, wide=info.wide)
+                                  genres=list(first.genres) if first else [("f", "f")], start=info.mtime, wide=info.wide,
+                                  station=first.station if first else None)
             self.jobs.append(imp_run.Job(p, prog, info))
             added += 1
         self._refresh_videos()
@@ -583,11 +615,11 @@ class ImportApp(tk.Tk):
             messagebox.showinfo("タイトル設定", "動画を選んでください", parent=self)
             return
 
-        def apply_all(channel, genres):
+        def apply_all(channel, genres, station):
             for j in self.jobs:
-                j.program.channel, j.program.genres = channel, list(genres)
+                j.program.channel, j.program.genres, j.program.station = channel, list(genres), station
 
-        dlg = ProgramDialog(self, self.jobs[idx], apply_all)
+        dlg = ProgramDialog(self, self.jobs[idx], apply_all, self.stations)
         self.wait_window(dlg)
         if dlg.result is not None:
             self.jobs[idx].program = dlg.result

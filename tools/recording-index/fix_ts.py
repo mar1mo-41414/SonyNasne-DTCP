@@ -21,11 +21,11 @@ def crc32_mpeg(data):
     return crc
 
 
-def build_pmt(kind, pcr_pid=0x100):
+def build_pmt(kind, pcr_pid=0x100, program=PROGRAM):
     vtype = 0x02 if kind == "dr" else 0x1B
     es = bytes([vtype]) + (0xE000 | 0x100).to_bytes(2, "big") + (0xF000 | len(VIDEO_DESC)).to_bytes(2, "big") + VIDEO_DESC
     es += bytes([0x0F]) + (0xE000 | 0x110).to_bytes(2, "big") + (0xF000 | len(AUDIO_DESC)).to_bytes(2, "big") + AUDIO_DESC
-    body = PROGRAM.to_bytes(2, "big") + bytes([0xC1, 0x00, 0x00]) + (0xE000 | pcr_pid).to_bytes(2, "big") \
+    body = program.to_bytes(2, "big") + bytes([0xC1, 0x00, 0x00]) + (0xE000 | pcr_pid).to_bytes(2, "big") \
         + (0xF000 | len(PROG_INFO)).to_bytes(2, "big") + PROG_INFO + es
     sec = bytes([0x02]) + (0xB000 | (len(body) + 4)).to_bytes(2, "big") + body
     return sec + crc32_mpeg(sec).to_bytes(4, "big")

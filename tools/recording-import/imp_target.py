@@ -51,6 +51,10 @@ class Target:
         """公式 API の録画件数 (取れない対象は None)。"""
         return None
 
+    def stations(self):
+        """本体のチャンネル一覧 (地上波のデジタル TV)。[{"nw_id","ts_id","svc_id","ch_no","key","name"}]。取れない対象は []。"""
+        return []
+
 
 # --------------------------------------------------------------------------- PC にマウントした内蔵 HDD
 
@@ -337,6 +341,28 @@ class SshTarget(Target):
                 return int(json.loads(r.read().decode())["count"])
         except Exception:
             return None
+
+    def stations(self):
+        try:
+            with urllib.request.urlopen(f"http://{self.host}:64210/status/channelListGet?broadcastingType=2", timeout=8) as r:
+                items = json.loads(r.read().decode())["channel"]
+        except Exception:
+            return []
+        keys = {}                                           # リモコンのキーは、同じ TS の代表のサービスだけに付いている
+        for c in items:
+            if c.get("remoteControlKeyId"):
+                keys.setdefault(c.get("transportStreamId"), c["remoteControlKeyId"])
+        out = []
+        for c in items:
+            if c.get("serviceType") != 1:                   # デジタル TV のサービスだけ (データ放送などは除く)
+                continue
+            try:
+                out.append({"nw_id": int(c["networkId"]), "ts_id": int(c["transportStreamId"]), "svc_id": int(c["serviceId"]),
+                            "ch_no": int(c["channelNumber"]), "key": int(c.get("remoteControlKeyId") or keys.get(c.get("transportStreamId"), 0)),
+                            "name": str(c.get("serviceName") or "")})
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
 
     def finish(self, restart, log):
         """録画 DB は本体の起動時に読み込まれる。反映するには再起動が要る (約 30 秒)。"""

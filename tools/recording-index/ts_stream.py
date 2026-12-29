@@ -23,9 +23,9 @@ class TsError(ValueError):
     """TS が想定した形ではない。"""
 
 
-def process(src, dst, kind, progress=None, cancel=None, chunk_packets=16384):
+def process(src, dst, kind, progress=None, cancel=None, chunk_packets=16384, program=fix_ts.PROGRAM):
     """src (188 バイト形式の TS) を処理して dst に書く。戻り値: {'pmt': 差し替えた PMT の数, 'adts': 直した ADTS フレーム数, 'packets': 総数}。"""
-    pmt = fix_ts.build_pmt(kind)
+    pmt = fix_ts.build_pmt(kind, program=program)
     assert len(pmt) <= 183
     pmt_fill = pmt + b"\xff" * (183 - len(pmt))
     total = os.path.getsize(src)

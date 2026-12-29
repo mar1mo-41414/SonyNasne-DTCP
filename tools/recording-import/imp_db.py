@@ -49,6 +49,57 @@ def load_module(hint=None):
         raise DbError(str(e))
 
 
+@dataclass(frozen=True)
+class Station:
+    """放送局 (地上波のサービス)。録画 DB の nw_id / ts_id / svc_id / ch_no / one_touch (リモコンのキー) に入る値。
+    本体のチャンネル一覧 (チャンネルスキャンの結果) にある値を使う。"""
+    nw_id: int
+    ts_id: int
+    svc_id: int
+    ch_no: int
+    one_touch: int
+    name: str = ""
+
+    def label(self):
+        return f"{self.ch_no:03d}  {self.name}".rstrip()
+
+    def ids(self):
+        return (self.nw_id, self.ts_id, self.svc_id)
+
+
+# 放送局を指定しないときの値。最初の実録画 (NHK 総合) の値で、本体のチャンネル一覧が他の局でも、この値で登録する (従来の動作)
+DEFAULT_STATION = Station(0x7880, 0x7880, 0xDE00, 31, 3, "")
+
+
+def stations_from_db(db, default_name="PC取り込み"):
+    """録画 DB の既存の録画から、放送局の一覧を作る (本体のチャンネル一覧が取れないときの代わり)。
+    取り込みの録画が付けたチャンネル名 (既定 'PC取り込み') は、実際の放送局名ではないので使わない。"""
+    seen = {}
+    for ci in db.entries():
+        try:
+            st = Station(int(ci.findtext("nw_id"), 16), int(ci.findtext("ts_id"), 16), int(ci.findtext("svc_id"), 16),
+                         int(ci.findtext("ch_no")), int(ci.findtext("one_touch")), (ci.findtext("ch_name") or "").strip())
+        except (TypeError, ValueError):
+            continue
+        old = seen.get(st.ids())
+        if old is None or (old.name in ("", default_name) and st.name not in ("", default_name)):
+            seen[st.ids()] = st
+    return sorted(seen.values(), key=lambda s: (s.ch_no, s.svc_id))
+
+
+def merge_stations(api, from_db):
+    """本体のチャンネル一覧 (api) を主にして、録画 DB 由来の値を足す。同じ局 (nw/ts/svc が同じ) の one_touch は、
+    実際に公式 FW が書いた録画 DB の値を使う。"""
+    dbs = {s.ids(): s for s in from_db}
+    out = {}
+    for s in api:
+        d = dbs.get(s.ids())
+        out[s.ids()] = Station(s.nw_id, s.ts_id, s.svc_id, s.ch_no, d.one_touch if d else s.one_touch, s.name or (d.name if d else ""))
+    for s in from_db:
+        out.setdefault(s.ids(), s)
+    return sorted(out.values(), key=lambda s: (s.ch_no, s.svc_id))
+
+
 @dataclass
 class Program:
     """タイトル設定画面で入力する、番組の情報。"""
@@ -59,6 +110,7 @@ class Program:
     channel: str = "PC取り込み"                          # チャンネル名 (一覧の放送局名)
     start: int = 0                                     # 放送開始の日時 (UNIX 秒)。0 なら呼び出し側が決める
     wide: bool = True                                  # 映像の縦横比 16:9 (False は 4:3)
+    station: object = None                             # 放送局 (Station)。None なら DEFAULT_STATION
 
 
 _BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -80,6 +132,10 @@ def validate(prog):
         raise ValueError("番組名 (タイトル) を入力してください")
     p.short = clean(p.short, LIMITS["short"])
     p.channel = clean(p.channel, LIMITS["channel"]) or "PC取り込み"
+    st = p.station
+    if st is not None and not (isinstance(st, Station) and all(0 <= v <= 0xFFFF for v in st.ids()) and 1 <= st.ch_no <= 999
+                               and 0 <= st.one_touch <= 12):
+        raise ValueError("放送局の指定が正しくありません")
     det = []
     for name, body in p.details:
         name, body = clean(name, LIMITS["detail_name"]), clean(body, LIMITS["detail"], multiline=True)
@@ -149,6 +205,9 @@ def make_entry(prog, rec_path, cont_id, evt_id, start, dr, mo, thumb_size):
 
     setv("cont_id", cont_id)
     setv("rec_path", rec_path)
+    st = prog.station or DEFAULT_STATION
+    setv("nw_id", f"{st.nw_id:x}"); setv("ts_id", f"{st.ts_id:x}"); setv("svc_id", f"{st.svc_id:x}")
+    setv("ch_no", st.ch_no); setv("one_touch", st.one_touch)
     setv("ch_name", prog.channel)
     setv("actual_evt_id", evt_id)
     setv("r_start", start); setv("r_end", end + 1)

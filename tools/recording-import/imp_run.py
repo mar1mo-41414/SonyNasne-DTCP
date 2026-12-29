@@ -95,7 +95,8 @@ def read_dtcp_id(target, opts):
 
 
 def preflight(target, opts):
-    """接続して、DB と ID を確かめる。戻り値: {"listing": [...], "busy": [...], "free": バイト, "thumb": bool, "count": API の件数}"""
+    """接続して、DB と ID を確かめる。戻り値: {"listing": [...], "busy": [...], "free": バイト, "thumb": bool, "count": API の件数,
+    "stations": 選べる放送局 (imp_db.Station) の一覧}"""
     target.check()
     mod = load_mod(opts)
     db = imp_db.BucketDb.load(target, mod)
@@ -106,8 +107,14 @@ def preflight(target, opts):
     except nt.KeyNotFound:
         thumb = False
     busy = [ci.findtext("rec_path") for ci in db.entries() if (ci.findtext("rec_stat") or "Idle") != "Idle"]
+    api = []
+    for c in target.stations():
+        try:
+            api.append(imp_db.Station(c["nw_id"], c["ts_id"], c["svc_id"], c["ch_no"], c["key"], c["name"]))
+        except KeyError:
+            pass
     return {"listing": db.listing(), "busy": busy, "free": target.free_bytes(), "thumb": thumb, "count": target.api_count(),
-            "gens": db.gens}
+            "gens": db.gens, "stations": imp_db.merge_stations(api, imp_db.stations_from_db(db))}
 
 
 # --------------------------------------------------------------------------- 進み具合
@@ -175,7 +182,7 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel):
     # --- DR 画質
     log(f"  DR 画質に変換 ({plan['mux'] / 1e6:.1f} Mbps)")
     ts = os.path.join(tmp, "dr.ts")
-    imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel)
+    imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station)
     files, _ = ni.make_index(ts, "dr")
     log("  DR 画質の本体を暗号化")
     r = imp_media.write_body(ts, f"{rec_disk}/{Q_DR}/0000", plan["mux"], dtcp, os.path.join(stage, pre, Q_DR, "0000"),
@@ -192,7 +199,7 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel):
     # --- モバイル画質 (サムネイルもこの TS から作る)
     log("  モバイル画質に変換")
     ts = os.path.join(tmp, "mobile.ts")
-    imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel)
+    imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station)
     P.stage("idx", 0.0, "索引・サムネイルを作成中")
     kf = ni.keyframes(ts)
     files, _ = ni.make_index(ts, "mobile")
@@ -398,6 +405,14 @@ def _genres(specs):
     return out or [("f", "f")]
 
 
+def pick_station(stations, ch_no):
+    """チャンネル番号で放送局を選ぶ。無ければ RunError。"""
+    hit = [s for s in stations if s.ch_no == ch_no]
+    if not hit:
+        raise RunError(f"チャンネル {ch_no} は、選べる放送局にありません (--list-stations で確認できます)")
+    return hit[0]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="動画を nasne の録画として登録する", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
@@ -418,7 +433,9 @@ def main(argv=None):
     ap.add_argument("--desc", default="", help="番組概要")
     ap.add_argument("--detail", action="append", default=[], metavar="見出し=本文", help="番組詳細 (複数可)")
     ap.add_argument("--genre", action="append", metavar="大:中", help="ジャンル (16 進 1 桁ずつ。例 3:f=ドラマ。最大 3)")
-    ap.add_argument("--channel", default="PC取り込み")
+    ap.add_argument("--channel", help="チャンネル名 (一覧の放送局名)。省略すると、--station の局名、なければ PC取り込み")
+    ap.add_argument("--station", type=int, metavar="CH", help="放送局のチャンネル番号 (本体のチャンネル一覧にあるもの。例: 21)。--list-stations で一覧")
+    ap.add_argument("--list-stations", action="store_true", help="選べる放送局を表示して終わる")
     ap.add_argument("--start", help="放送日時 (日本時間。例: 2026-12-29 20:00)。省略するとファイルの更新日時")
     ap.add_argument("videos", nargs="*")
     a = ap.parse_args(argv)
@@ -434,8 +451,14 @@ def main(argv=None):
             for p, t, s, d in r["listing"]:
                 print(f"  {p}  {imp_db.fmt_start(s)}  {d // 60}分  {t}")
             return 0
+        if a.list_stations:
+            for st in preflight(target, opts)["stations"]:
+                print(f"{st.ch_no:>4}  {st.name}  (nw=0x{st.nw_id:04x} ts=0x{st.ts_id:04x} svc=0x{st.svc_id:04x} リモコン {st.one_touch})")
+            return 0
         if not a.videos:
             ap.error("動画を指定してください")
+        station = pick_station(preflight(target, opts)["stations"], a.station) if a.station is not None else None
+        channel = a.channel or (station.name if station and station.name else "PC取り込み")
         start = 0
         if a.start:
             start = imp_db.parse_start(a.start)
@@ -444,8 +467,8 @@ def main(argv=None):
             info = imp_media.probe(v)
             title = a.title if (a.title and len(a.videos) == 1) else (info.title or os.path.splitext(os.path.basename(v))[0])
             det = [tuple(d.split("=", 1)) if "=" in d else ("番組内容", d) for d in a.detail]
-            jobs.append(Job(v, imp_db.Program(title=title, short=a.desc, details=det, genres=_genres(a.genre), channel=a.channel,
-                                              start=start, wide=info.wide), info))
+            jobs.append(Job(v, imp_db.Program(title=title, short=a.desc, details=det, genres=_genres(a.genre), channel=channel,
+                                              start=start, wide=info.wide, station=station), info))
         res = run(target, jobs, opts, log=lambda s: print(s, flush=True),
                   progress=lambda f, t: print(f"\r  {f * 100:5.1f}%  {t}      ", end="", file=sys.stderr, flush=True))
         print(file=sys.stderr)
