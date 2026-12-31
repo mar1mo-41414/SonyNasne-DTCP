@@ -775,6 +775,88 @@ class TestEndToEnd(Base):
         self.assertGreater(kf[-1][0] - kf[-2][0], 1)
         self.assertLess((kf[-2][1] - kf[0][1]) / 90000, 6.0)
 
+    def fix_opts(self, backup):
+        return imp_run.Options(dtcp_id=FAKE_ID, work_dir=self.tmp, backup_dir=os.path.join(self.tmp, backup))
+
+    def old_style(self, t, **kw):
+        """目印の機能が入る前の形 (索引に目印なし) で登録した録画を 1 本作る。戻り値: 索引ファイルの辞書。"""
+        imp_run.run(t, [self.job(seconds=6, **kw)], self.opts(tail_index=False), log=lambda s: None)
+        return self.mobile_index()[0]
+
+    def test_fix_tail_adds_marks_to_existing_recording(self):
+        t = self.hdd()
+        before = self.old_style(t)
+        mk = lambda: self.fix_opts("bk2")
+        logs = []
+        res = imp_run.fix_tail(t, mk(), log=logs.append, dry_run=True)
+        self.assertEqual([r["status"] for r in res], ["would"])
+        self.assertEqual(self.mobile_index()[0], before)                       # 確認だけでは書かない
+        res = imp_run.fix_tail(t, mk(), log=logs.append)
+        self.assertEqual([(r["rec_path"], r["status"]) for r in res], [("00/00", "fixed")])
+        after, kf = self.mobile_index()
+        self.assertTrue(ni.has_tail(after))
+        self.assertGreaterEqual((kf[-2][1] - kf[0][1]) / 90000, 6.0)
+        self.assertEqual({n: v for n, v in after.items() if n not in ni.TABLE_FILES}, {n: v for n, v in before.items() if n not in ni.TABLE_FILES})
+        # 新しく登録したときと同じ索引になる
+        t2 = self.hdd_second()
+        imp_run.run(t2, [self.job(seconds=6)], self.opts(), log=lambda s: None)
+        self.assertEqual(self.mobile_index_of(self.root2)[0], after)
+        # 書く前の索引が控えてある
+        saved = [os.path.join(dp, n) for dp, _, fn in os.walk(os.path.join(self.tmp, "bk2")) for n in fn]
+        self.assertEqual(sorted(os.path.basename(x) for x in saved), sorted(ni.TABLE_FILES))
+        for x in saved:
+            with open(x, "rb") as f:
+                self.assertEqual(f.read(), before[os.path.basename(x)])
+        # 2 回目は何もしない
+        res = imp_run.fix_tail(t, mk(), log=logs.append)
+        self.assertEqual([r["status"] for r in res], ["done"])
+        self.assertEqual(self.mobile_index()[0], after)
+
+    def hdd_second(self):
+        self.root2 = make_hdd(os.path.join(self.tmp, "hdd2"))
+        return imp_target.LocalTarget(self.root2)
+
+    def mobile_index_of(self, root):
+        d = os.path.join(root, imp_target.ROOT_DIR, "00", "00", "0004", "0001")
+        files = self.read_dir(d)
+        return files, ni.decode_keyframes(files)
+
+    def test_fix_tail_leaves_other_recordings_alone(self):
+        """放送を録画したもの (長さが 2.4 Mbps の換算と合わない)・録画中のものは触らない。"""
+        t = self.hdd()
+        imp_run.run(t, [self.job(seconds=6), self.job("d.mp4", seconds=6, title="別の動画"), self.job("e.mp4", seconds=6, title="三本目")],
+                    self.opts(tail_index=False), log=lambda s: None)
+        db = imp_db.BucketDb.load(t, MOD)
+        es = {c.findtext("rec_path"): c for c in db.entries()}
+        es["00/01"].find("st_dur2").text = "123"                               # 長さが合わない = 取り込んだものではない
+        es["00/02"].find("rec_stat").text = "Recording"                        # 録画中
+        face, dbb, genb = db.serialize()
+        t.write(f"00/{imp_db.FACE_DB[face]}", dbb)
+        t.write(f"00/{imp_db.FACE_GEN[face]}", genb)
+        snap = tree_hash(self.root)
+        res = imp_run.fix_tail(t, self.fix_opts("bk3"), log=lambda s: None, dry_run=True)
+        self.assertEqual({r["rec_path"]: r["status"] for r in res}, {"00/00": "would", "00/01": "skip", "00/02": "busy"})
+        imp_run.fix_tail(t, self.fix_opts("bk3"), log=lambda s: None)
+        changed = [g for g in ("00", "01", "02") if not ni.has_tail(self.read_dir(os.path.join(self.root, imp_target.ROOT_DIR, "00", g, "0004", "0001")))]
+        self.assertEqual(changed, ["01", "02"])                                # 足したのは 00 だけ
+        self.assertNotEqual(tree_hash(self.root), snap)
+
+    def test_fix_tail_restores_when_write_fails(self):
+        t = self.hdd()
+        before = self.old_style(t)
+        real_write = t.write
+        calls = []
+
+        def flaky(rel, data):
+            calls.append(rel)
+            if rel.endswith("001_3.dat") and len(calls) <= 3:                       # 3 つ目の書き込み (001_3) で失敗させる
+                raise imp_target.TargetError("書けない")
+            return real_write(rel, data)
+        t.write = flaky
+        with self.assertRaises(imp_target.TargetError):
+            imp_run.fix_tail(t, self.fix_opts("bk4"), log=lambda s: None)
+        self.assertEqual(self.mobile_index()[0], before)                        # 元に戻っている
+
     def test_quotes_in_program_survive_two_runs(self):
         """" や & を含む番組情報を登録して、続けてもう 1 本登録できる (2 回目は、1 回目が書いた DB を読む)。"""
         t = self.hdd()

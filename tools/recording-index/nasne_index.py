@@ -144,6 +144,15 @@ def decode_keyframes(files):
     return kf
 
 
+def _has_tail(kf):
+    return len(kf) >= 3 and kf[-1][0] - kf[-2][0] == 1                      # 本物のキーフレームは 1 パケットでは終わらない = すでに足してある
+
+
+def has_tail(files):
+    """索引に、extend_tail() の終端の目印がすでにあるか。"""
+    return _has_tail(decode_keyframes(files))
+
+
 def extend_tail(files, kind, total_packets, end_sec):
     """索引の末尾に、位置が増えていく 2 個の終端の目印 (実際の終わりより後の時刻のキーフレーム) を足す。映像・DB は変えない。
 
@@ -161,7 +170,7 @@ def extend_tail(files, kind, total_packets, end_sec):
     again = build_tables(kf, pmt, kind)
     if any(again[n] != files[n] for n in TABLE_FILES):
         return files, False
-    if len(kf) >= 3 and kf[-1][0] - kf[-2][0] == 1:                       # 本物のキーフレームは 1 パケットでは終わらない = すでに足してある
+    if _has_tail(kf):
         return files, False
     pts0, (last_pkt, last_pts) = kf[0][1], kf[-1]
     e1 = max(pts0 + int(round((end_sec + TAIL_MARGIN) * 90000)), last_pts + int(round(TAIL_MARGIN * 90000)))

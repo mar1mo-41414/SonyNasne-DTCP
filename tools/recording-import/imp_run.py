@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -160,6 +161,84 @@ def preflight(target, opts):
             pass
     return {"listing": db.listing(), "busy": busy, "free": target.free_bytes(), "thumb": thumb, "count": target.api_count(),
             "gens": db.dbs[imp_db.BUCKET].gens, "stations": imp_db.merge_stations(api, imp_db.stations_from_db(db))}
+
+
+# --------------------------------------------------------------------------- 取り込み済みの録画の索引を直す
+
+MOBILE_INDEX = "0004/0001"
+INDEX_READ = ("000.dat", "000_1.dat", "000_2.dat", "001.dat", "001_3.dat", "001_4_0.dat", "001_5_0.dat", "005.dat")
+INDEX_WRITE_ORDER = ("001_5_0.dat", "001_4_0.dat", "001_3.dat", "001.dat")       # 後ろの表から。読む側が見る 001 / 001_3 を最後にする
+
+
+def fix_tail(target, opts, log=print, dry_run=False):
+    """すでに nasne にある、このツールで取り込んだ録画のモバイル索引に、終端の目印を足す (公式アプリの総時間を実際の終わりまで延ばす)。
+
+    書き換えるのは、モバイル画質の索引の表 4 ファイルだけ。映像・DB・サムネイルは変えない。本体は索引を再起動なしで読み直すので、再起動は要らない。
+    DB の索引の大きさ (st_i_size2) は更新しない (数十バイトの差。本体の動作には影響しなかった)。再生中の録画は避けること。
+    対象は、モバイルの長さ (st_dur2) が本体の大きさと 2.4 Mbps から換算した長さと合う録画 = このツールで取り込んだもの。放送を録画したものは触らない。
+    書く前の索引は <控えの場所>/<日時>/index/ に保存する。戻り値: [{"rec_path", "title", "status", "note"}]。
+    status: fixed (書いた) / would (dry_run で、書くはずだった) / done (すでに足してある) / skip (対象外・足せない) / busy (録画中)。
+    """
+    target.check()
+    mod = load_mod(opts)
+    db = imp_db.Library(target, mod)
+    bdir = os.path.join(opts.backup_dir, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"), "index")
+    out = []
+
+    def note(rp, title, status, msg):
+        out.append(dict(rec_path=rp, title=title, status=status, note=msg))
+        log(f"  {rp}  「{title}」  {msg}")
+
+    log(f"取り込み済みの録画の索引を調べます ({target.describe()})" + (" — 確認だけ (書き込みません)" if dry_run else ""))
+    for ci in sorted(db.entries(), key=lambda c: c.findtext("rec_path") or ""):
+        rp, title = ci.findtext("rec_path") or "", ci.findtext("evt_inf_tbl/evt_inf/evt_name") or ""
+        if (ci.findtext("rec_stat") or "Idle") != "Idle":
+            note(rp, title, "busy", "録画中なので飛ばします")
+            continue
+        size2, dur2 = int(ci.findtext("st_c_size2") or 0), int(ci.findtext("st_dur2") or 0)
+        packets = size2 // 192
+        if size2 <= 0 or size2 % 192 or dur2 != int(packets * 188 * 8 / imp_media.MUX_MOBILE):
+            note(rp, title, "skip", "このツールで取り込んだ録画ではないので、触りません")
+            continue
+        try:
+            files = {n: target.read(f"{rp}/{MOBILE_INDEX}/{n}") for n in INDEX_READ}
+            new, added = ni.extend_tail(files, "mobile", packets, packets * 188 * 8 / imp_media.MUX_MOBILE)
+        except (OSError, imp_target.TargetError, struct.error, KeyError, IndexError, AssertionError) as e:
+            note(rp, title, "skip", f"モバイルの索引を読めないので飛ばします ({e})")
+            continue
+        if not added:
+            if ni.has_tail(files):
+                note(rp, title, "done", "終端の目印はすでにあります")
+            else:
+                note(rp, title, "skip", "索引が想定した形でないので、触りません")
+            continue
+        if dry_run:
+            note(rp, title, "would", "終端の目印を足します")
+            continue
+        dst = os.path.join(bdir, rp, MOBILE_INDEX)
+        os.makedirs(dst, exist_ok=True)
+        for n in INDEX_WRITE_ORDER:
+            with open(os.path.join(dst, n), "wb") as f:
+                f.write(files[n])
+        imp_target.give_to_invoker(imp_target.DATA_DIR)
+        try:
+            for n in INDEX_WRITE_ORDER:
+                target.write(f"{rp}/{MOBILE_INDEX}/{n}", new[n])
+            for n in INDEX_WRITE_ORDER:
+                if target.read(f"{rp}/{MOBILE_INDEX}/{n}") != new[n]:
+                    raise RunError(f"{rp} の {n} を書いたのに、読み戻した内容が違います")
+        except BaseException:
+            for n in INDEX_WRITE_ORDER[::-1]:                       # 失敗したら、控えの内容に戻す
+                try:
+                    target.write(f"{rp}/{MOBILE_INDEX}/{n}", files[n])
+                except Exception:
+                    pass
+            raise
+        note(rp, title, "fixed", "終端の目印を足しました")
+    n_fixed = sum(1 for r in out if r["status"] in ("fixed", "would"))
+    log(f"{'足せる録画' if dry_run else '足した録画'}: {n_fixed} 件" + ("" if dry_run or not n_fixed else f" (書き換え前の索引: {bdir})")
+        + "。公式アプリは、開き直すと新しい総時間になります")
+    return out
 
 
 # --------------------------------------------------------------------------- 進み具合
@@ -670,6 +749,10 @@ def main(argv=None):
     ap.add_argument("--set-only", action="store_true",
                     help="nasne に送らず、変換してセットを保存するだけにする (--save-set が要る。--ssh / --hdd は放送局の一覧を読むときだけ)")
     ap.add_argument("--check", action="store_true", help="接続・DB・ID の確認だけして終わる")
+    ap.add_argument("--fix-tail", action="store_true",
+                    help="すでに nasne にある、このツールで取り込んだ録画のモバイル索引に、終端の目印を足して終わる (公式アプリが最後まで再生する。"
+                         "索引の 4 ファイルだけを書き換え、映像・DB は変えない。再起動は要らない)")
+    ap.add_argument("--dry-run", action="store_true", help="--fix-tail で、足せる録画を表示するだけで書き込まない")
     ap.add_argument("--title", help="番組名 (動画が 1 本のとき)。省略するとファイル名")
     ap.add_argument("--desc", default="", help="番組概要")
     ap.add_argument("--detail", action="append", default=[], metavar="見出し=本文", help="番組詳細 (複数可)")
@@ -684,8 +767,10 @@ def main(argv=None):
         ap.error("--set-only には --save-set DIR が要ります")
     if not a.set_only and not (a.ssh or a.hdd):
         ap.error("--ssh か --hdd を指定してください (変換してセットを保存するだけなら --save-set DIR --set-only)")
-    if (a.check or a.list_stations) and not (a.ssh or a.hdd):
-        ap.error("--check と --list-stations には --ssh か --hdd が要ります")
+    if (a.check or a.list_stations or a.fix_tail) and not (a.ssh or a.hdd):
+        ap.error("--check・--list-stations・--fix-tail には --ssh か --hdd が要ります")
+    if a.dry_run and not a.fix_tail:
+        ap.error("--dry-run は --fix-tail と一緒に使います")
     opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
                    save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose, tail_pad=max(0.0, a.tail_pad),
                    tail_index=not a.no_tail_index)
@@ -706,6 +791,9 @@ def main(argv=None):
                   f"録画中 {len(r['busy'])} 件、API 件数 {r['count']}")
             for p, t, s, d in r["listing"]:
                 print(f"  {p}  {imp_db.fmt_start(s)}  {d // 60}分  {t}")
+            return 0
+        if a.fix_tail:
+            fix_tail(target, opts, log=emit, dry_run=a.dry_run)
             return 0
         if a.list_stations:
             for st in preflight(target, opts)["stations"]:

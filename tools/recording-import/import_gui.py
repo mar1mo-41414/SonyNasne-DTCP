@@ -447,6 +447,8 @@ class ImportApp(tk.Tk):
         cf = ttk.Frame(tgt)
         cf.grid(row=3, column=0, columnspan=4, sticky="ew", padx=6, pady=4)
         ttk.Button(cf, text="接続確認 (登録済みの録画を読む)", command=self._check).pack(side="left")
+        self.b_fix = ttk.Button(cf, text="取り込み済みの録画の索引を直す", command=self._fix_tail)
+        self.b_fix.pack(side="left", padx=(8, 0))
         self.v_conn = tk.StringVar(value="")
         ttk.Label(cf, textvariable=self.v_conn).pack(side="left", padx=10)
 
@@ -667,6 +669,37 @@ class ImportApp(tk.Tk):
                 self.q.put(("check_err", traceback.format_exc(limit=3)))
         threading.Thread(target=work, daemon=True).start()
 
+    def _fix_tail(self):
+        """すでに nasne にある、このツールで取り込んだ録画のモバイル索引に終端の目印を足す (公式アプリが最後まで再生するようになる)。"""
+        if self.running:
+            return
+        try:
+            target, opts = self.make_target(), self.make_options()
+        except KNOWN_ERRORS as e:
+            messagebox.showwarning("登録先", str(e), parent=self)
+            return
+        if not messagebox.askokcancel(
+                "取り込み済みの録画の索引を直す",
+                f"対象: {target.describe()}\n\nこのツールで取り込んだ録画のモバイル画質の索引 (4 ファイル) の末尾に、終端の目印を足します。"
+                "公式アプリの総時間が約 2 秒短くなるのを避け、最後まで再生できるようにします。\n\n"
+                "・映像・録画 DB は変えません。nasne の再起動は要りません。\n"
+                "・放送を録画したもの、録画中のものには触りません。\n"
+                "・書き換え前の索引は控えを保存します。\n・再生中の録画は避けてください。", parent=self):
+            return
+        self._save()
+        self.running = True
+        self._set_busy()
+        self.v_status.set("索引を直しています…")
+
+        def work():
+            try:
+                self.q.put(("fixed", imp_run.fix_tail(target, opts, log=lambda s: self.q.put(("log", s)))))
+            except KNOWN_ERRORS as e:
+                self.q.put(("error", str(e)))
+            except Exception:
+                self.q.put(("error", "想定外のエラー:\n" + traceback.format_exc(limit=4)))
+        threading.Thread(target=work, daemon=True).start()
+
     def _show_check(self, r):
         self.stations = list(r.get("stations") or [])
         for i in self.tv_ex.get_children():
@@ -788,6 +821,7 @@ class ImportApp(tk.Tk):
     def _set_busy(self):
         self.b_start.configure(state="disabled" if self.running else "normal")
         self.b_cancel.configure(state="normal" if self.running else "disabled")
+        self.b_fix.configure(state="disabled" if self.running else "normal")
         self._on_saveset()
 
     def _cancel(self):
@@ -872,6 +906,15 @@ class ImportApp(tk.Tk):
                     self.running = False
                     self._set_busy()
                     self._show_check(m[1])
+                elif k == "fixed":
+                    res = m[1]
+                    n = sum(1 for r in res if r["status"] == "fixed")
+                    self.running = False
+                    self._set_busy()
+                    self.v_status.set(f"完了: {n} 件の索引に終端の目印を足しました")
+                    if not getattr(self, "quiet", False):
+                        messagebox.showinfo("完了", f"{n} 件の録画の索引を直しました。公式アプリは、開き直すと新しい総時間になります。\n\n"
+                                            + "\n".join(f"・{r['rec_path']}  「{r['title']}」  {r['note']}" for r in res[:12]), parent=self)
                 elif k == "check_err":
                     self.running = False
                     self._set_busy()
