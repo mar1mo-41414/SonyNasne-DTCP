@@ -210,6 +210,20 @@ class TestLog(unittest.TestCase):
                 self.assertTrue(f.read().endswith("run 6\n"))
 
 
+class TestListFolder(unittest.TestCase):
+    def test_only_top_level_videos_and_sets(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("b.zip", "a.MP4", "memo.txt", "c.zip.part", "._b.zip"):
+                open(os.path.join(d, n), "w").close()
+            os.mkdir(os.path.join(d, "sub.zip"))
+            self.assertEqual([os.path.basename(p) for p in imp_run.list_folder(d)], ["a.MP4", "b.zip"])
+
+    def test_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(imp_run.RunError):
+                imp_run.list_folder(d)
+
+
 class TestTsStream(Base):
     def test_equals_two_step_tools(self):
         """ts_stream は、fix_ts → mimic_ts --flip-adts を順に掛けたものとバイト一致する (docs/62 §13)。"""

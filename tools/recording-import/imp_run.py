@@ -92,6 +92,25 @@ def parse_dtcp_id(text):
     return bytes.fromhex(t)
 
 
+# --------------------------------------------------------------------------- フォルダの指定
+
+VIDEO_SUFFIXES = tuple(".mp4 .mkv .avi .mov .webm .ts .m2ts .mts .flv .wmv .mpg .mpeg .m4v".split())
+
+
+def list_folder(folder):
+    """フォルダ直下 (下の階層は見ない) の、動画とセット (zip) を名前順に返す。「.」で始まるものは除く。"""
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as e:
+        raise RunError(f"フォルダを読めません: {folder} ({e.strerror or e})")
+    found = [os.path.join(folder, n) for n in names
+             if not n.startswith(".") and (n.lower().endswith(VIDEO_SUFFIXES) or imp_set.is_set_path(n))]
+    found = [p for p in found if os.path.isfile(p)]
+    if not found:
+        raise RunError(f"動画もセット (zip) もありません: {folder}")
+    return found
+
+
 # --------------------------------------------------------------------------- 接続確認
 
 def load_mod(opts):
@@ -646,7 +665,7 @@ def main(argv=None):
     ap.add_argument("--station", type=int, metavar="CH", help="放送局のチャンネル番号 (本体のチャンネル一覧にあるもの。例: 21)。--list-stations で一覧")
     ap.add_argument("--list-stations", action="store_true", help="選べる放送局を表示して終わる")
     ap.add_argument("--start", help="放送日時 (日本時間。例: 2026-12-29 20:00)。省略するとファイルの更新日時")
-    ap.add_argument("videos", nargs="*", help="動画、または保存したセット (.zip)")
+    ap.add_argument("videos", nargs="*", help="動画、保存したセット (.zip)、またはそれらを置いたフォルダ (直下だけ)")
     a = ap.parse_args(argv)
     if a.set_only and not a.save_set:
         ap.error("--set-only には --save-set DIR が要ります")
@@ -688,6 +707,7 @@ def main(argv=None):
         if a.start:
             start = imp_db.parse_start(a.start)
         jobs = []
+        a.videos = [p for v in a.videos for p in (list_folder(v) if os.path.isdir(v) else [v])]
         for v in a.videos:
             if imp_set.is_set_path(v):
                 jobs.append(Job.from_set(v))                       # 変換済み。番組情報はセットの中身を使う

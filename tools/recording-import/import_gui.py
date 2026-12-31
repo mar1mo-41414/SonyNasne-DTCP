@@ -42,7 +42,7 @@ STATION_NONE = "指定しない (031 として登録)"
 GENRE_ITEMS = [GENRE_NONE] + [f"{v}" for k, v in imp_db.GENRES.items()]
 GENRE_BY_LABEL = {v: k for k, v in imp_db.GENRES.items()}
 KNOWN_ERRORS = (imp_run.RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, imp_set.SetError, ValueError)
-VIDEO_EXTS = "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.m2ts *.mts *.flv *.wmv *.mpg *.mpeg *.m4v"
+VIDEO_EXTS = " ".join("*" + s for s in imp_run.VIDEO_SUFFIXES)
 VIDEO_TYPES = [("動画・セット (zip)", VIDEO_EXTS + " *.zip"), ("動画", VIDEO_EXTS), ("変換済みのセット (zip)", "*.zip"), ("すべてのファイル", "*.*")]
 
 
@@ -108,6 +108,20 @@ def detect_disks(roots=None, mounts=None):
 
 
 # --------------------------------------------------------------------------- タイトル設定画面
+
+def hide_hidden_files(root):
+    """ファイル・フォルダの選択画面で、隠しファイル (.で始まる名前) を最初は出さない。
+    Linux の Tk の選択画面は、何もしないと全部出る (「隠しファイルを表示」のチェックで切り替えられるようになる)。
+    macOS・Windows は OS の選択画面を使うので、何もしない。"""
+    if root.tk.call("tk", "windowingsystem") != "x11":
+        return
+    try:
+        root.tk.call("tk_getOpenFile", "-nonexistent-option")    # 選択画面の定義だけを読み込ませる (必ず失敗する)
+    except tk.TclError:
+        pass
+    root.tk.call("set", "::tk::dialog::file::showHiddenBtn", "1")
+    root.tk.call("set", "::tk::dialog::file::showHiddenVar", "0")
+
 
 class ProgramDialog(tk.Toplevel):
     """動画 1 本の、番組名・番組情報を入力する画面。OK すると self.result に Program が入る。"""
@@ -348,6 +362,7 @@ class ImportApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("nasne 録画取り込み — 動画を録画として登録")
+        hide_hidden_files(self)
         self.geometry("900x960")
         self.minsize(780, 760)
         self.q = queue.Queue()
@@ -461,6 +476,7 @@ class ImportApp(tk.Tk):
         bf = ttk.Frame(vf)
         bf.grid(row=0, column=2, sticky="n", padx=6)
         ttk.Button(bf, text="動画・セットを追加…", command=self._add).pack(fill="x", pady=2)
+        ttk.Button(bf, text="フォルダを追加…", command=self._add_folder).pack(fill="x", pady=2)
         ttk.Button(bf, text="タイトル設定…", command=self._edit).pack(fill="x", pady=2)
         ttk.Button(bf, text="削除", command=self._remove).pack(fill="x", pady=2)
 
@@ -664,7 +680,8 @@ class ImportApp(tk.Tk):
             self.tv.insert("", "end", iid=str(k), values=(j.program.title, "セット" if j.is_set else "動画", os.path.basename(j.path),
                                                          human_dur(j.info.duration), "16:9" if j.program.wide else "4:3"))
 
-    def add_videos(self, paths):
+    def add_videos(self, paths, errors=None):
+        """errors (list) を渡すと、追加できなかったものは画面に出さずに、そこに入れる。"""
         added = 0
         for p in paths:
             if any(os.path.abspath(p) == os.path.abspath(j.path) for j in self.jobs):
@@ -682,7 +699,10 @@ class ImportApp(tk.Tk):
                                           station=first.station if first else None)
                     job = imp_run.Job(p, prog, info)
             except KNOWN_ERRORS as e:
-                messagebox.showwarning("追加できません", f"{os.path.basename(p)}\n{e}", parent=self)
+                if errors is None:
+                    messagebox.showwarning("追加できません", f"{os.path.basename(p)}\n{e}", parent=self)
+                else:
+                    errors.append(f"{os.path.basename(p)}: {e}")
                 continue
             self.jobs.append(job)
             added += 1
@@ -698,6 +718,34 @@ class ImportApp(tk.Tk):
             last = str(len(self.jobs) - 1)
             self.tv.selection_set(last)
             self._edit(int(last))
+
+    def _add_folder(self):
+        if self.running:
+            messagebox.showinfo("フォルダを追加", "登録中は動画を追加できません。終わってから追加してください", parent=self)
+            return
+        d = filedialog.askdirectory(title="動画・セット (zip) のあるフォルダ (直下だけを読みます)", parent=self)
+        if d:
+            self.add_folder(d)
+
+    def add_folder(self, folder):
+        """フォルダの中身をまとめて追加する。セット (zip) だけなら、番組情報は入っているのでタイトル設定は開かない。"""
+        try:
+            paths = imp_run.list_folder(folder)
+        except imp_run.RunError as e:
+            messagebox.showwarning("フォルダを追加", str(e), parent=self)
+            return
+        errors = []
+        added = self.add_videos(paths, errors)
+        self._log_line(f"フォルダから {added} 本を追加しました: {folder}")
+        for s in errors:
+            self._log_line("追加できません: " + s)
+        if errors:
+            messagebox.showwarning("追加できません", f"{len(errors)} 件は追加できませんでした:\n" + "\n".join(errors[:8])
+                                   + ("\n… (残りはログ欄)" if len(errors) > 8 else ""), parent=self)
+        if added and not all(imp_set.is_set_path(p) for p in paths):
+            last = len(self.jobs) - 1                              # 動画があるときは、ファイル追加と同じくタイトル設定を開く
+            self.tv.selection_set(str(last))
+            self._edit(last)
 
     def _selected(self):
         s = self.tv.selection()
