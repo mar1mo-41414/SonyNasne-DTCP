@@ -82,6 +82,7 @@ class Options:
     save_dir: str = None               # 変換したセット (zip) を保存するフォルダ。None なら保存しない
     verbose: bool = False              # 詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)
     gpu: bool = False                  # NVIDIA GPU を使う (デコードとモバイル画質の変換)
+    tail_pad: float = imp_media.TAIL_PAD   # 変換のとき末尾に足す余白 (秒)。0 なら足さない (公式アプリが末尾を約 2 秒短く再生するため)
     send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
 
@@ -289,9 +290,9 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
             src.extract_ts("dr", ts, progress=lambda f: P.stage("ext_dr", f, "セットを読み込み中"), cancel=cancel)
             files = src.index_files("dr")
         else:
-            plan = imp_media.dr_plan(info.duration)
+            plan = imp_media.dr_plan(info.out_duration)
             mux = plan["mux"]
-            log(f"  DR 画質に変換 ({mux / 1e6:.1f} Mbps)")
+            log(f"  DR 画質に変換 ({mux / 1e6:.1f} Mbps)" + (f"、末尾に {info.tail_pad:g} 秒の余白を足す" if info.tail_pad > 0 else ""))
             imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu, vlog=log if verbose else None)
             files, _ = ni.make_index(ts, "dr")
         if saver is not None:
@@ -381,14 +382,14 @@ def work_need(job):
     """作業フォルダに要る領域の見積もり (バイト)。"""
     if job.is_set:
         return int(job.pack.ts_size("dr") * 2.1) + (1 << 28)          # 取り出した TS + 暗号化した本体
-    return imp_media.estimate(job.info.duration)
+    return imp_media.estimate(job.info.out_duration)
 
 
 def target_need(job):
     """nasne の HDD に置く大きさの見積もり (バイト)。"""
     if job.is_set:
         return job.pack.body_size()
-    d = job.info.duration
+    d = job.info.out_duration
     return (imp_media.dr_plan(d)["mux"] / 8 * d * 192 / 188 + imp_media.MUX_MOBILE / 8 * d * 192 / 188)
 
 
@@ -455,7 +456,8 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
         if j.info is None:
             j.info = imp_media.probe(j.path)
         if not j.is_set:
-            imp_media.dr_plan(j.info.duration)                  # 長すぎる動画はここで断る
+            j.info.tail_pad = max(0.0, float(opts.tail_pad or 0))
+            imp_media.dr_plan(j.info.out_duration)              # 長すぎる動画はここで断る
     if send:
         db.check_fit([j.program for j in jobs])                 # DB の容量に収まるか (変換を始める前に)
     work_base = opts.work_dir or tempfile.gettempdir()
@@ -473,7 +475,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             os.makedirs(opts.save_dir, exist_ok=True)
         except OSError as e:
             raise RunError(f"セットの保存先を作れません: {opts.save_dir} ({e.strerror or e})")
-        sneed = sum(imp_set.estimate(j.info.duration, imp_media.dr_plan(j.info.duration)["mux"]) for j in jobs if not j.is_set)
+        sneed = sum(imp_set.estimate(j.info.out_duration, imp_media.dr_plan(j.info.out_duration)["mux"]) for j in jobs if not j.is_set)
         if shutil.disk_usage(opts.save_dir).free < sneed:
             raise RunError(f"セットの保存先の空きが足りません (約 {sneed / 2**30:.1f} GiB 必要): {opts.save_dir}")
 
@@ -651,6 +653,9 @@ def main(argv=None):
     ap.add_argument("--thumb-key-file", help="サムネイルの鍵 (16 進のファイル、または thumbnail.dart)")
     ap.add_argument("-v", "--verbose", action="store_true", help="詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)")
     ap.add_argument("--gpu", action="store_true", help="NVIDIA GPU を使う (デコードとモバイル画質の変換)")
+    ap.add_argument("--tail-pad", type=float, default=imp_media.TAIL_PAD, metavar="秒",
+                    help=f"変換のとき末尾に足す余白 (最後の映像を止めた絵と無音。既定 {imp_media.TAIL_PAD:g} 秒、0 で足さない)。"
+                         "公式アプリは末尾を約 2 秒短く再生するため。セットから取り込むときは効かない")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
     ap.add_argument("--save-set", metavar="DIR", help="変換したセット (動画 1 本ごとの zip。暗号化しない) を DIR に保存する")
@@ -674,7 +679,7 @@ def main(argv=None):
     if (a.check or a.list_stations) and not (a.ssh or a.hdd):
         ap.error("--check と --list-stations には --ssh か --hdd が要ります")
     opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
-                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose)
+                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose, tail_pad=max(0.0, a.tail_pad))
     logfile = imp_log.LogFile()
 
     def emit(s):

@@ -31,6 +31,7 @@ MUX_DR_MAX = 12_000_000
 MUX_DR_MIN = 3_000_000                 # これより低いと画質が実用にならないので、長すぎる動画は断る
 AUDIO_DR, AUDIO_MOBILE = 256_000, 160_000
 VERBOSE_SEC = 30          # 詳しいログで、途中経過を書く間隔 (秒)
+TAIL_PAD = 2.5            # 末尾に足す余白 (秒)。公式アプリは、本物の録画も含め、末尾を約 2 秒短く再生する (docs/62 §15.11)
 
 
 class MediaError(Exception):
@@ -59,6 +60,12 @@ class SourceInfo:
     def __init__(self, path, duration, width, height, sar, has_audio, mtime, title):
         self.path, self.duration, self.width, self.height = path, duration, width, height
         self.sar, self.has_audio, self.mtime, self.title = sar, has_audio, mtime, title
+        self.tail_pad = 0.0                                # 変換するときに末尾へ足す余白 (秒)。登録の実行時に決まる
+
+    @property
+    def out_duration(self):
+        """変換後の長さ (秒): 動画の長さ + 末尾の余白。"""
+        return self.duration + self.tail_pad
 
     @property
     def dar(self):
@@ -167,18 +174,20 @@ def mpegts_args(station=None):
 
 def build_cmd(info, kind, out_ts, plan=None, station=None, gpu=False):
     """ffmpeg のコマンドを作る。kind: 'dr' | 'mobile'。station: 放送局 (imp_db.Station)。
-    gpu: NVIDIA GPU を使う (入力のデコードと、モバイルの H.264。DR の MPEG-2 は NVENC に無いので CPU)。"""
+    gpu: NVIDIA GPU を使う (入力のデコードと、モバイルの H.264。DR の MPEG-2 は NVENC に無いので CPU)。
+    info.tail_pad が正なら、末尾に、最後の映像を止めた絵と無音の余白を足す。"""
+    pad = f"tpad=stop_mode=clone:stop_duration={info.tail_pad:.3f}," if info.tail_pad > 0 else ""
     if kind == "dr":
         w, h = fit(info.dar, 1440, 1080, 4 / 3)
         vf = (f"scale={w}:{h}:flags=lanczos,pad=1440:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=4/3,"
-              f"fps=30000/1001,format=yuv420p,setfield=tff")            # 放送と同じトップフィールド先行
+              f"fps=30000/1001,{pad}format=yuv420p,setfield=tff")        # 放送と同じトップフィールド先行
         venc = ["-c:v", "mpeg2video", "-profile:v", "main", "-b:v", str(plan["vbr"]), "-maxrate", str(plan["vmax"]),
                 "-bufsize", str(plan["vmax"] * 2 // 3), "-g", "15", "-bf", "2", "-flags", "+ildct+ilme"]
         aud, mux = AUDIO_DR, plan["mux"]
     else:
         w, h = fit(info.dar, 704, 480, 40 / 33)
         vf = (f"scale={w}:{h}:flags=lanczos,pad=720:480:(ow-iw)/2:(oh-ih)/2:black,setsar=40/33,"
-              f"fps=30000/1001,format=yuv420p")
+              f"fps=30000/1001,{pad}format=yuv420p")
         venc = ["-c:v", "libx264", "-profile:v", "main", "-level", "3.0", "-preset", "medium", "-b:v", "1500k",
                 "-maxrate", "1800k", "-bufsize", "2400k", "-g", "45", "-keyint_min", "45", "-sc_threshold", "0", "-bf", "2"]
         if gpu:                                            # 上の libx264 と同じ形 (45 フレームごとの IDR、同じレート)
@@ -193,8 +202,9 @@ def build_cmd(info, kind, out_ts, plan=None, station=None, gpu=False):
         maps = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
     else:
         maps = ["-map", "0:v:0", "-map", "0:a:0"]
-    cmd += maps + ["-vf", vf] + venc + ["-c:a", "aac", "-b:a", str(aud), "-ar", "48000", "-ac", "2"]
-    cmd += ["-t", f"{info.duration:.3f}", "-f", "mpegts", "-muxrate", str(mux)] + mpegts_args(station) + [out_ts]
+    cmd += maps + ["-vf", vf] + (["-af", "apad"] if info.tail_pad > 0 and info.has_audio else []) + venc \
+        + ["-c:a", "aac", "-b:a", str(aud), "-ar", "48000", "-ac", "2"]
+    cmd += ["-t", f"{info.out_duration:.3f}", "-f", "mpegts", "-muxrate", str(mux)] + mpegts_args(station) + [out_ts]
     return cmd
 
 
@@ -242,7 +252,7 @@ def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=N
     raw = out_ts + ".raw"
     program = station.svc_id if station is not None else ts_stream.fix_ts.PROGRAM
     try:
-        run_ffmpeg(build_cmd(info, kind, raw, plan, station, gpu), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel, vlog)
+        run_ffmpeg(build_cmd(info, kind, raw, plan, station, gpu), info.out_duration, (lambda f: progress(f * 0.9)) if progress else None, cancel, vlog)
         try:
             ts_stream.process(raw, out_ts, kind, progress=(lambda a, b: progress(0.9 + 0.1 * a / b)) if progress else None, cancel=cancel,
                               program=program)

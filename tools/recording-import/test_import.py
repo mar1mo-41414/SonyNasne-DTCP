@@ -9,6 +9,7 @@
 import datetime
 import hashlib
 import os
+import re
 import shutil
 import io
 import json
@@ -597,7 +598,7 @@ class TestEndToEnd(Base):
         saved = imp_media.SPLIT_PACKETS
         imp_media.SPLIT_PACKETS = 20000
         try:
-            imp_run.run(t, [self.job()], self.opts(), log=lambda s: None)
+            imp_run.run(t, [self.job()], self.opts(tail_pad=0), log=lambda s: None)       # 分け方がファイル数に出るように、余白は足さない
         finally:
             imp_media.SPLIT_PACKETS = saved
         d = os.path.join(self.root, imp_target.ROOT_DIR, "00", "00", "0001", "0000")
@@ -616,6 +617,59 @@ class TestEndToEnd(Base):
         self.assertEqual(r.stderr.strip(), "")
         self.assertIn("mpeg2video", subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", ts],
                                                    capture_output=True, text=True).stdout)
+
+    def test_tail_pad_is_frozen_picture_and_silence(self):
+        """公式アプリは末尾を約 2 秒短く再生するので、変換のとき末尾に余白 (最後の映像を止めた絵と無音) を足す。
+        長さ・DB の長さ・映像の静止・音声の無音を、DR・モバイルの両方で確かめる。足さない指定 (0) なら足さない。"""
+        j = self.job(seconds=4)
+        self.assertAlmostEqual(j.info.duration, 4.0, delta=0.1)
+        imp_run.run(self.hdd(), [j], self.opts(), log=lambda s: None)
+        self.assertEqual(j.info.tail_pad, imp_media.TAIL_PAD)
+        e = imp_db.BucketDb.load(imp_target.LocalTarget(self.root), MOD).entries()[0]
+        want = j.info.duration + imp_media.TAIL_PAD
+        for q, f in (("0001", "st_dur1"), ("0004", "st_dur2")):
+            self.assertAlmostEqual(int(e.findtext(f)), want, delta=1.0, msg=f)             # DB の長さも余白ぶん長い (整数秒)
+        for q in ("0001", "0004"):
+            ts = self.decrypt("00", q)
+            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", ts],
+                                       capture_output=True, text=True).stdout)
+            self.assertAlmostEqual(dur, want, delta=0.3, msg=q)
+            # 余白は、最初の 4 秒は動き、そのあと止まった絵・無音
+            fz = subprocess.run(["ffmpeg", "-v", "info", "-i", ts, "-map", "0:v:0", "-vf", "freezedetect=n=-45dB:d=1.5", "-f", "null", "-"],
+                                capture_output=True, text=True).stderr
+            starts = [float(x) for x in re.findall(r"freeze_start: ([0-9.]+)", fz)]
+            self.assertEqual(len(starts), 1, f"{q}: {fz[-400:]}")
+            self.assertAlmostEqual(starts[0], 4.0, delta=0.6, msg=q)                          # 止まった絵は、元の動画の終わり (4 秒) から
+            vol = subprocess.run(["ffmpeg", "-v", "info", "-ss", "4.6", "-i", ts, "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+                                 capture_output=True, text=True).stderr
+            self.assertRegex(vol, r"max_volume: -(\d+\.\d) dB", q)
+            self.assertGreater(float(re.search(r"max_volume: -(\d+\.\d) dB", vol).group(1)), 60, f"{q}: 余白の音声が無音ではない")
+            head = subprocess.run(["ffmpeg", "-v", "info", "-t", "3", "-i", ts, "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"],
+                                  capture_output=True, text=True).stderr
+            self.assertLess(float(re.search(r"max_volume: (-?\d+\.\d) dB", head).group(1)), -3, q)     # 前半は音がある (無音ではない)
+            self.assertGreater(float(re.search(r"max_volume: (-?\d+\.\d) dB", head).group(1)), -40, q)
+
+    def test_tail_pad_zero_keeps_length(self):
+        j = self.job(seconds=4)
+        imp_run.run(self.hdd(), [j], self.opts(tail_pad=0), log=lambda s: None)
+        e = imp_db.BucketDb.load(imp_target.LocalTarget(self.root), MOD).entries()[0]
+        self.assertEqual((j.info.tail_pad, j.info.out_duration), (0.0, j.info.duration))
+        self.assertAlmostEqual(int(e.findtext("st_dur1")), j.info.duration, delta=1.0)
+        self.assertNotIn("tpad", " ".join(imp_media.build_cmd(j.info, "dr", "o.ts", imp_media.dr_plan(j.info.duration))))
+
+    def test_tail_pad_in_ffmpeg_command(self):
+        j = self.job(seconds=4)
+        j.info.tail_pad = 2.5
+        for kind in ("dr", "mobile"):
+            cmd = imp_media.build_cmd(j.info, kind, "o.ts", imp_media.dr_plan(j.info.out_duration))
+            self.assertEqual(cmd[cmd.index("-t") + 1], f"{j.info.duration + 2.5:.3f}")
+            vf = cmd[cmd.index("-vf") + 1]
+            self.assertIn("tpad=stop_mode=clone:stop_duration=2.500,format=yuv420p", vf)
+            self.assertEqual(cmd[cmd.index("-af") + 1], "apad")
+        j.info.has_audio = False                                                           # 音声の無い動画は、無音を足す側で長さが決まる
+        cmd = imp_media.build_cmd(j.info, "dr", "o.ts", imp_media.dr_plan(j.info.out_duration))
+        self.assertNotIn("-af", cmd)
+        self.assertIn("-shortest", cmd)
 
     def test_quotes_in_program_survive_two_runs(self):
         """" や & を含む番組情報を登録して、続けてもう 1 本登録できる (2 回目は、1 回目が書いた DB を読む)。"""

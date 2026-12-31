@@ -385,6 +385,7 @@ class ImportApp(tk.Tk):
         self.v_scripts = tk.StringVar(value=st.get("scripts", ""))
         self.v_restart = tk.BooleanVar(value=st.get("restart", True))
         self.v_verbose = tk.BooleanVar(value=st.get("verbose", False))
+        self.v_tailpad = tk.BooleanVar(value=st.get("tailpad", True))          # 変換のとき末尾に余白を足す
         self.has_nvidia = imp_media.nvidia_available()
         self.v_gpu = tk.BooleanVar(value=self.has_nvidia and st.get("gpu", False))
         self.v_saveset = tk.BooleanVar(value=st.get("saveset", False))          # 変換したセット (zip) を保存する
@@ -529,6 +530,8 @@ class ImportApp(tk.Tk):
             self.cb_gpu.state(["disabled"])
         ttk.Checkbutton(op, variable=self.v_verbose, text="詳しいログ (ffmpeg の出力と、30 秒ごとの進み具合・残り時間)").grid(
             row=8, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        ttk.Checkbutton(op, variable=self.v_tailpad, text=f"末尾に {imp_media.TAIL_PAD:g} 秒の余白を足す (公式アプリは末尾を約 2 秒短く再生するため。"
+                        "最後の映像を止めた絵と無音。動画から変換するときだけ)").grid(row=9, column=0, columnspan=3, sticky="w", padx=6, pady=2)
 
         rf = ttk.Frame(self)
         rf.grid(row=5, column=0, sticky="ew", **pad)
@@ -603,7 +606,7 @@ class ImportApp(tk.Tk):
         save_settings(dict(kind=self.v_kind.get(), host=self.v_host.get(), user=self.v_user.get(), key=self.v_key.get(),
                            port=self.v_port.get(), hdd=self.v_hdd.get(), sys1=self.v_sys1.get(), work=self.v_work.get(),
                            thumbkey=self.v_thumbkey.get(), scripts=self.v_scripts.get(), restart=bool(self.v_restart.get()),
-                           gpu=bool(self.v_gpu.get()), verbose=bool(self.v_verbose.get()), saveset=bool(self.v_saveset.get()), savemode=self.v_savemode.get(), savedir=self.v_savedir.get()))
+                           gpu=bool(self.v_gpu.get()), verbose=bool(self.v_verbose.get()), tailpad=bool(self.v_tailpad.get()), saveset=bool(self.v_saveset.get()), savemode=self.v_savemode.get(), savedir=self.v_savedir.get()))
 
     def _on_close(self):
         if self.running:
@@ -632,7 +635,8 @@ class ImportApp(tk.Tk):
     def make_options(self):
         o = imp_run.Options(nasne_scripts=self.v_scripts.get().strip() or None, thumb_key_file=self.v_thumbkey.get().strip() or None,
                             work_dir=self.v_work.get().strip() or None, restart=bool(self.v_restart.get()),
-                            gpu=bool(self.v_gpu.get()), verbose=bool(self.v_verbose.get()))
+                            gpu=bool(self.v_gpu.get()), verbose=bool(self.v_verbose.get()),
+                            tail_pad=imp_media.TAIL_PAD if self.v_tailpad.get() else 0.0)
         if self.v_kind.get() == "hdd" and self.v_id.get().strip():
             o.dtcp_id = imp_run.parse_dtcp_id(self.v_id.get())
         return o
