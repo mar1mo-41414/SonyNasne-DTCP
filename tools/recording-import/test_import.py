@@ -623,7 +623,7 @@ class TestEndToEnd(Base):
         長さ・DB の長さ・映像の静止・音声の無音を、DR・モバイルの両方で確かめる。足さない指定 (0) なら足さない。"""
         j = self.job(seconds=4)
         self.assertAlmostEqual(j.info.duration, 4.0, delta=0.1)
-        imp_run.run(self.hdd(), [j], self.opts(), log=lambda s: None)
+        imp_run.run(self.hdd(), [j], self.opts(tail_pad=imp_media.TAIL_PAD), log=lambda s: None)
         self.assertEqual(j.info.tail_pad, imp_media.TAIL_PAD)
         e = imp_db.BucketDb.load(imp_target.LocalTarget(self.root), MOD).entries()[0]
         want = j.info.duration + imp_media.TAIL_PAD
@@ -649,9 +649,10 @@ class TestEndToEnd(Base):
             self.assertLess(float(re.search(r"max_volume: (-?\d+\.\d) dB", head).group(1)), -3, q)     # 前半は音がある (無音ではない)
             self.assertGreater(float(re.search(r"max_volume: (-?\d+\.\d) dB", head).group(1)), -40, q)
 
-    def test_tail_pad_zero_keeps_length(self):
+    def test_tail_pad_is_off_by_default(self):
+        """既定では、映像を変えない (余白を足さない)。"""
         j = self.job(seconds=4)
-        imp_run.run(self.hdd(), [j], self.opts(tail_pad=0), log=lambda s: None)
+        imp_run.run(self.hdd(), [j], self.opts(), log=lambda s: None)
         e = imp_db.BucketDb.load(imp_target.LocalTarget(self.root), MOD).entries()[0]
         self.assertEqual((j.info.tail_pad, j.info.out_duration), (0.0, j.info.duration))
         self.assertAlmostEqual(int(e.findtext("st_dur1")), j.info.duration, delta=1.0)

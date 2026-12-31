@@ -82,7 +82,7 @@ class Options:
     save_dir: str = None               # 変換したセット (zip) を保存するフォルダ。None なら保存しない
     verbose: bool = False              # 詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)
     gpu: bool = False                  # NVIDIA GPU を使う (デコードとモバイル画質の変換)
-    tail_pad: float = imp_media.TAIL_PAD   # 変換のとき末尾に足す余白 (秒)。0 なら足さない (公式アプリが末尾を約 2 秒短く再生するため)
+    tail_pad: float = 0.0              # 変換のとき末尾に足す余白 (秒)。既定は足さない (映像を変えない)。公式アプリで最後まで再生したいときの手段: imp_media.TAIL_PAD (2.5 秒)
     send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
 
@@ -653,9 +653,9 @@ def main(argv=None):
     ap.add_argument("--thumb-key-file", help="サムネイルの鍵 (16 進のファイル、または thumbnail.dart)")
     ap.add_argument("-v", "--verbose", action="store_true", help="詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)")
     ap.add_argument("--gpu", action="store_true", help="NVIDIA GPU を使う (デコードとモバイル画質の変換)")
-    ap.add_argument("--tail-pad", type=float, default=imp_media.TAIL_PAD, metavar="秒",
-                    help=f"変換のとき末尾に足す余白 (最後の映像を止めた絵と無音。既定 {imp_media.TAIL_PAD:g} 秒、0 で足さない)。"
-                         "公式アプリは末尾を約 2 秒短く再生するため。セットから取り込むときは効かない")
+    ap.add_argument("--tail-pad", type=float, default=0.0, metavar="秒",
+                    help=f"変換のとき末尾に足す余白の秒数 (最後の映像を止めた絵と無音。既定は 0 = 足さない。{imp_media.TAIL_PAD:g} を勧める)。"
+                         "映像を変えるので、公式アプリで最後まで再生したいときだけ使う。セットから取り込むときは効かない")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
     ap.add_argument("--save-set", metavar="DIR", help="変換したセット (動画 1 本ごとの zip。暗号化しない) を DIR に保存する")

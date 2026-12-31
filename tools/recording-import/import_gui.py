@@ -385,7 +385,7 @@ class ImportApp(tk.Tk):
         self.v_scripts = tk.StringVar(value=st.get("scripts", ""))
         self.v_restart = tk.BooleanVar(value=st.get("restart", True))
         self.v_verbose = tk.BooleanVar(value=st.get("verbose", False))
-        self.v_tailpad = tk.BooleanVar(value=st.get("tailpad", True))          # 変換のとき末尾に余白を足す
+        self.v_tailpad = tk.BooleanVar(value=st.get("tailpad", False))          # 変換のとき末尾に余白を足す
         self.has_nvidia = imp_media.nvidia_available()
         self.v_gpu = tk.BooleanVar(value=self.has_nvidia and st.get("gpu", False))
         self.v_saveset = tk.BooleanVar(value=st.get("saveset", False))          # 変換したセット (zip) を保存する
@@ -530,8 +530,8 @@ class ImportApp(tk.Tk):
             self.cb_gpu.state(["disabled"])
         ttk.Checkbutton(op, variable=self.v_verbose, text="詳しいログ (ffmpeg の出力と、30 秒ごとの進み具合・残り時間)").grid(
             row=8, column=0, columnspan=3, sticky="w", padx=6, pady=2)
-        ttk.Checkbutton(op, variable=self.v_tailpad, text=f"末尾に {imp_media.TAIL_PAD:g} 秒の余白を足す (公式アプリは末尾を約 2 秒短く再生するため。"
-                        "最後の映像を止めた絵と無音。動画から変換するときだけ)").grid(row=9, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        ttk.Checkbutton(op, variable=self.v_tailpad, text=f"末尾に {imp_media.TAIL_PAD:g} 秒の余白を足す (映像を変えます。公式アプリは末尾を約 2 秒短く再生するので、"
+                        "最後まで再生したいときだけ。最後の絵の静止と無音。動画から変換するときだけ)").grid(row=9, column=0, columnspan=3, sticky="w", padx=6, pady=2)
 
         rf = ttk.Frame(self)
         rf.grid(row=5, column=0, sticky="ew", **pad)
