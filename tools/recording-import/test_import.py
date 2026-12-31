@@ -335,6 +335,66 @@ class TestDb(Base):
 # --------------------------------------------------------------------------- 通し (擬似 HDD)
 
 @unittest.skipUnless(HAVE_FFMPEG and MOD is not None, "ffmpeg か SonyNasne-debian が無い")
+class TestDetect(unittest.TestCase):
+    """HDD の自動検出。sudo で起動して $USER が root になっても、元のユーザーの /media/<ユーザー>/ を見る。"""
+
+    def setUp(self):
+        try:
+            import import_gui
+        except ImportError as e:                    # tkinter が無い環境
+            self.skipTest(str(e))
+        self.gui = import_gui
+        self.dlm = imp_target.dlm_module()
+        self.tmp = tempfile.mkdtemp(prefix="detect-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.media = os.path.join(self.tmp, "media")
+        for u in ("alice", "bob"):                  # udisks の自動マウントと同じ並び: /media/<ユーザー>/{sys1,user}。録画 DB は user だけ
+            os.makedirs(os.path.join(self.media, u, "user", imp_target.ROOT_DIR, "00"))
+            os.makedirs(os.path.join(self.media, u, "sys1"))
+        os.makedirs(os.path.join(self.media, "alice", "other"))     # 録画 DB の無いディスク
+
+    def roots(self, env, is_root):
+        rs = self.dlm.media_roots(tops=(self.media,), env=env, is_root=is_root)
+        return [r for r in rs if r.startswith(self.tmp)]           # 実機の /mnt などは見ない
+
+    def test_sudo_looks_at_the_original_user(self):
+        roots = self.roots({"USER": "root", "SUDO_USER": "alice"}, False)
+        self.assertIn(os.path.join(self.media, "alice"), roots)
+        self.assertNotIn(os.path.join(self.media, "bob"), roots)
+        self.assertEqual(self.gui.detect_disks(roots=roots, mounts=[]), [os.path.join(self.media, "alice", "user")])
+
+    def test_root_sees_every_user(self):
+        found = self.gui.detect_disks(roots=self.roots({"USER": "root"}, True), mounts=[])
+        self.assertEqual(sorted(found), [os.path.join(self.media, u, "user") for u in ("alice", "bob")])
+
+    def test_plain_user_sees_only_own_disks(self):
+        found = self.gui.detect_disks(roots=self.roots({"USER": "bob"}, False), mounts=[])
+        self.assertEqual(found, [os.path.join(self.media, "bob", "user")])
+
+    def test_without_sudo_user_root_name_finds_nothing(self):
+        # 修正前の動き: $USER が root だけだと /media/root を見て、何も見つからなかった。root なら全員分を見るので見つかる
+        self.assertEqual(self.gui.detect_disks(roots=self.roots({"USER": "root"}, False), mounts=[]), [])
+
+    def test_mount_table_finds_any_place_once(self):
+        elsewhere = os.path.join(self.tmp, "srv", "nasne", imp_target.ROOT_DIR, "00")
+        os.makedirs(elsewhere)
+        mp = os.path.join(self.tmp, "srv", "nasne")
+        roots = self.roots({"USER": "alice"}, False)
+        found = self.gui.detect_disks(roots=roots, mounts=[mp, os.path.join(self.media, "alice", "user")])
+        self.assertEqual(sorted(found), sorted([mp, os.path.join(self.media, "alice", "user")]))   # media と mounts の重複は 1 つ
+
+    def test_candidate_dirs_uses_the_same_roots(self):
+        d = os.path.join(self.media, "alice", "sys1")
+        open(os.path.join(d, self.dlm.DLM_NAME), "wb").close()
+        old = self.dlm.media_roots
+        roots = self.roots({"USER": "root", "SUDO_USER": "alice"}, False)
+        self.dlm.media_roots = lambda *a, **k: roots
+        try:
+            self.assertEqual(self.dlm.candidate_dirs(), [d])
+        finally:
+            self.dlm.media_roots = old
+
+
 class TestEndToEnd(Base):
     def opts(self, **kw):
         return imp_run.Options(dtcp_id=FAKE_ID, work_dir=self.tmp, backup_dir=os.path.join(self.tmp, "bk"), **kw)

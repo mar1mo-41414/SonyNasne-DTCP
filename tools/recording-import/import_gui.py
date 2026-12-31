@@ -69,18 +69,34 @@ def human_size(n):
     return f"{n / 2**30:.1f} GiB" if n >= 2**30 else f"{n / 2**20:.0f} MiB"
 
 
-def detect_disks():
-    """録画 DB (00000015/) のあるマウント先の候補。"""
-    roots = []
-    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
-    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt", "/Volumes"):
+def detect_disks(roots=None, mounts=None):
+    """録画 DB (00000015/00) のあるマウント先の候補。
+
+    自動マウントの置き場 (``/media/<ユーザー>/`` など。sudo で起動しても元のユーザーの分を見る) の直下と、
+    Linux では /proc/mounts にあるブロックデバイスのマウント先 (場所は問わない) を見る。roots / mounts はテスト用。
+    """
+    dlm = imp_target.dlm_module()
+    cands = []
+    for base in (dlm.media_roots() if roots is None else roots):
         try:
-            roots += [os.path.join(base, n) for n in sorted(os.listdir(base))]
+            cands += [os.path.join(base, n) for n in sorted(os.listdir(base))]
         except OSError:
             pass
+    cands += dlm.block_mounts() if mounts is None else mounts
     if sys.platform == "win32":
-        roots += [f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
-    return [r for r in roots if os.path.isdir(os.path.join(r, imp_target.ROOT_DIR, imp_db.BUCKET))]
+        cands += [f"{c}:\\" for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if os.path.exists(f"{c}:\\")]
+    found, seen = [], set()
+    for r in cands:
+        key = os.path.realpath(r)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if os.path.isdir(os.path.join(r, imp_target.ROOT_DIR, imp_db.BUCKET)):
+                found.append(r)
+        except OSError:
+            pass
+    return found
 
 
 # --------------------------------------------------------------------------- タイトル設定画面
@@ -216,7 +232,11 @@ class ProgramDialog(tk.Toplevel):
         self._refresh_rows()
         self.geometry("720x640")
         self.minsize(600, 560)
-        self.grab_set()
+        try:
+            self.wait_visibility()                          # 表示される前の grab は、環境によって失敗する (window not viewable)
+            self.grab_set()
+        except tk.TclError:
+            pass                                            # 親の操作を止められないだけ。入力はできる
         self.focus_set()
 
     # --- 番組詳細の行
@@ -489,6 +509,10 @@ class ImportApp(tk.Tk):
             return
         self.v_hdd.set(found[0])
         self._log_line(f"検出: {', '.join(found)}")
+        if not self.v_sys1.get().strip() and not self.v_id.get().strip():
+            p = imp_target.dlm_module().find_sys1_dlm(found[0])
+            self._log_line(f"機器 ID の元 ({imp_target.DLM_NAME}): {p}" if p else
+                           f"機器 ID の元 ({imp_target.DLM_NAME}) が見つかりません。sys1 をマウントするか、sys1 の場所か DTCP ID を入れてください")
         if len(found) > 1:
             messagebox.showinfo("自動検出", "複数見つかりました。先頭を選びました:\n" + "\n".join(found), parent=self)
 
@@ -599,6 +623,9 @@ class ImportApp(tk.Tk):
         return added
 
     def _add(self):
+        if self.running:
+            messagebox.showinfo("動画を追加", "登録中は動画を追加できません。終わってから追加してください", parent=self)
+            return
         ps = filedialog.askopenfilenames(title="登録する動画", filetypes=VIDEO_TYPES, parent=self)
         if ps and self.add_videos(ps):
             last = str(len(self.jobs) - 1)
@@ -610,6 +637,9 @@ class ImportApp(tk.Tk):
         return int(s[0]) if s else None
 
     def _edit(self, idx=None):
+        if self.running:
+            messagebox.showinfo("タイトル設定", "登録中は番組情報を変えられません (開始時点の内容で登録されます)", parent=self)
+            return
         idx = self._selected() if idx is None else idx
         if idx is None:
             messagebox.showinfo("タイトル設定", "動画を選んでください", parent=self)

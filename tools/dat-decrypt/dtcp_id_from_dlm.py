@@ -118,18 +118,50 @@ def find_sys1_dlm(data_mount: str) -> str | None:
     return None
 
 
+def media_roots(tops: tuple[str, ...] = ("/media", "/run/media"), env=None, is_root: bool | None = None) -> list[str]:
+    """外付けディスクが自動マウントされる場所 (その直下に、ディスクごとのマウント先が並ぶ)。実在するものだけ。
+
+    udisks の自動マウントは ``/media/<ユーザー名>/<ラベル>`` (Ubuntu 系) か ``/run/media/<ユーザー名>/<ラベル>`` (Fedora 系)。
+    ``sudo`` で起動すると ``$USER`` が root になるので、``sudo`` を起こした人 (``$SUDO_USER``) の分も見る。
+    root で動いているときは、すべてのユーザーの分を見る。
+    """
+    env = os.environ if env is None else env
+    if is_root is None:
+        is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    users = []
+    for k in ("USER", "LOGNAME", "SUDO_USER", "USERNAME"):
+        v = env.get(k)
+        if v and v not in users:
+            users.append(v)
+    out = []
+    for top in tops:
+        names = list(users)
+        if is_root:
+            try:
+                names += [n for n in sorted(os.listdir(top)) if n not in names]
+            except OSError:
+                pass
+        out += [os.path.join(top, n) for n in names] + [top]     # top 自身: /media/<ラベル> に直接マウントする古い方式
+    out += ["/mnt", "/Volumes"]
+    return [d for d in dict.fromkeys(out) if os.path.isdir(d)]
+
+
+def block_mounts() -> list[str]:
+    """/proc/mounts にある、ブロックデバイス (/dev/…) のマウント先。場所を問わず探すために使う (Linux 以外は空)。"""
+    return [m for s, m in _mounts() if s.startswith("/dev/")]
+
+
 def candidate_dirs() -> list[str]:
     """ファイル選択の開始位置の候補: 一般的なマウント先の直下で、00110022.dlm があるディレクトリ。"""
-    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
     found = []
-    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt", "/Volumes"):
+    for base in media_roots():
         try:
             names = sorted(os.listdir(base))
         except OSError:
             continue
         for n in names:
             d = os.path.join(base, n)
-            if os.path.isfile(os.path.join(d, DLM_NAME)):
+            if os.path.isfile(os.path.join(d, DLM_NAME)) and d not in found:
                 found.append(d)
     return found
 

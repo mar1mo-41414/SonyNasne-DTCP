@@ -27,6 +27,15 @@ DLM_NAME = "00110022.dlm"
 GROUP_RE = re.compile(r"^\d\d/\d\d$")
 
 
+def dlm_module():
+    """機器 ID と sys1 の探索 (``tools/dat-decrypt/dtcp_id_from_dlm.py``)。"""
+    d = os.path.join(HERE, "..", "dat-decrypt")
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import dtcp_id_from_dlm
+    return dtcp_id_from_dlm
+
+
 class TargetError(Exception):
     """接続・読み書きの失敗。メッセージは利用者にそのまま見せてよい。"""
 
@@ -153,9 +162,7 @@ class LocalTarget(Target):
         if self.sys1:
             cands.append(self.sys1 if os.path.isfile(self.sys1) else os.path.join(self.sys1, DLM_NAME))
         else:
-            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "dat-decrypt"))
-            import dtcp_id_from_dlm
-            p = dtcp_id_from_dlm.find_sys1_dlm(self.root)
+            p = dlm_module().find_sys1_dlm(self.root)
             if p:
                 cands.append(p)
         for p in cands:

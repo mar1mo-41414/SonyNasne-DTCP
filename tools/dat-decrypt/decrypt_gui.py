@@ -103,17 +103,22 @@ def detect_disks() -> list[tuple[str, str | None]]:
     判別できない (他の OS など) ときは None を返し、利用者に選んでもらう。
     """
     roots: list[Path] = []
-    user = os.environ.get("USER") or os.environ.get("USERNAME") or ""
-    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt", "/Volumes"):
+    for base in dlm.media_roots():                         # sudo で起動しても、元のユーザーの /media/<ユーザー>/ を見る
         try:
             roots += [p for p in Path(base).iterdir() if p.is_dir()]
         except OSError:
             pass
+    roots += [Path(m) for m in dlm.block_mounts()]         # 場所を問わない: /proc/mounts のブロックデバイスのマウント先
     if sys.platform == "win32":
         roots += [Path(f"{c}:\\") for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if Path(f"{c}:\\").exists()]
     fs = _fs_types()
     found = []
+    seen = set()
     for p in roots:
+        real = os.path.realpath(p)
+        if real in seen:
+            continue
+        seen.add(real)
         try:
             if not (p / ex.nlr.DB_DIR).is_dir():
                 continue
