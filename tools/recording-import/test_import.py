@@ -27,6 +27,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "dat-decrypt"))
 sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
 import imp_db       # noqa: E402
+import imp_log      # noqa: E402
 import imp_media    # noqa: E402
 import imp_run      # noqa: E402
 import imp_set      # noqa: E402
@@ -35,6 +36,8 @@ import nasne_dat_decrypt as dd   # noqa: E402
 import nasne_thumb as nt   # noqa: E402
 import ts_stream    # noqa: E402
 import fix_ts       # noqa: E402
+
+imp_log.LOG_DIR = tempfile.mkdtemp(prefix="imp-test-logs-")     # テストで、利用者のログを押し出さない
 
 FAKE_ID = bytes.fromhex("0123456789")
 FAKE_KEY = "00112233445566778899aabbccddeeff"
@@ -192,6 +195,19 @@ class TestStation(Base):
         self.assertEqual(fix_ts.build_pmt("dr")[3:5], b"\xde\x00")                      # 従来と同じ
         self.assertEqual(fix_ts.build_pmt("dr", program=0xDE08)[3:5], b"\xde\x08")
         self.assertEqual(fix_ts.build_pmt("mobile", program=0xDC78)[3:5], b"\xdc\x78")
+
+
+class TestLog(unittest.TestCase):
+    def test_keeps_newest_five(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i in range(7):
+                log = imp_log.LogFile(d)
+                log.write(f"run {i}")
+                paths.append(log.path)
+            self.assertEqual(sorted(os.listdir(d)), sorted(os.path.basename(p) for p in paths[-5:]))
+            with open(paths[-1], encoding="utf-8") as f:
+                self.assertTrue(f.read().endswith("run 6\n"))
 
 
 class TestTsStream(Base):

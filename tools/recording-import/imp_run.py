@@ -33,6 +33,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "dat-decrypt"))
 sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
 import imp_db                          # noqa: E402
+import imp_log                         # noqa: E402
 import imp_media                       # noqa: E402
 import imp_set                         # noqa: E402
 import imp_target                      # noqa: E402
@@ -79,6 +80,7 @@ class Options:
     restart: bool = True               # nasne は再起動して DB を反映する
     allow_busy: bool = False           # 録画中でも続ける (再起動で録画が切れる)
     save_dir: str = None               # 変換したセット (zip) を保存するフォルダ。None なら保存しない
+    gpu: bool = False                  # NVIDIA GPU を使う (デコードとモバイル画質の変換)
     send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
 
@@ -228,7 +230,7 @@ def ts_part(ts, mux):
     return dict(size=n * 192, index=0, dur=int(n * 188 * 8 / mux))
 
 
-def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None):
+def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None, gpu=False):
     """動画 (またはセット) 1 本を用意する。
 
     動画なら DR・モバイルに変換して、188 バイトの TS・索引・サムネイルを作る。セットなら zip から取り出す。
@@ -262,7 +264,7 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
             plan = imp_media.dr_plan(info.duration)
             mux = plan["mux"]
             log(f"  DR 画質に変換 ({mux / 1e6:.1f} Mbps)")
-            imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station)
+            imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu)
             files, _ = ni.make_index(ts, "dr")
         if saver is not None:
             log("  DR 画質をセットに保存")
@@ -286,7 +288,7 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
         else:
             mux = imp_media.MUX_MOBILE
             log("  モバイル画質に変換")
-            imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station)
+            imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu)
             P.stage("idx", 0.0, "索引・サムネイルを作成中")
             kf = ni.keyframes(ts)
             files, _ = ni.make_index(ts, "mobile")
@@ -411,6 +413,11 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             raise RunError("保存する動画がありません (zip のセットは変換済みです)")
         P = Progress(progress, len(jobs))
 
+    if opts.gpu:
+        if not imp_media.nvidia_available():
+            raise RunError("NVIDIA GPU を使えません (NVIDIA のドライバと、h264_nvenc のある ffmpeg が要ります)")
+        log("NVIDIA GPU を使います (デコードとモバイル画質。DR 画質の変換は CPU)")
+
     # 動画と番組情報の検査
     for j in jobs:
         j.program = imp_db.validate(j.program)
@@ -473,7 +480,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             saver = imp_set.SetWriter(opts.save_dir, job.program.title) if (save and not job.is_set) else None
             saved = None
             try:
-                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver)
+                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver, opts.gpu)
                 if saver is not None:
                     saved = saver.close(job.program, job.info)
                     saved_paths.append(saved)
@@ -611,6 +618,7 @@ def main(argv=None):
     ap.add_argument("--dtcp-id", help="DTCP 機器 ID (16 進 10 桁)。省略すると 00110022.dlm から読む")
     ap.add_argument("--nasne-scripts", metavar="DIR", help="SonyNasne-debian の scripts/ の場所")
     ap.add_argument("--thumb-key-file", help="サムネイルの鍵 (16 進のファイル、または thumbnail.dart)")
+    ap.add_argument("--gpu", action="store_true", help="NVIDIA GPU を使う (デコードとモバイル画質の変換)")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
     ap.add_argument("--save-set", metavar="DIR", help="変換したセット (動画 1 本ごとの zip。暗号化しない) を DIR に保存する")
@@ -634,7 +642,12 @@ def main(argv=None):
     if (a.check or a.list_stations) and not (a.ssh or a.hdd):
         ap.error("--check と --list-stations には --ssh か --hdd が要ります")
     opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
-                   save_dir=a.save_set, send=not a.set_only)
+                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu)
+    logfile = imp_log.LogFile()
+
+    def emit(s):
+        print(s, flush=True)
+        logfile.write(s)
     try:
         if a.dtcp_id:
             opts.dtcp_id = parse_dtcp_id(a.dtcp_id)
@@ -671,20 +684,22 @@ def main(argv=None):
             det = [tuple(d.split("=", 1)) if "=" in d else ("番組内容", d) for d in a.detail]
             jobs.append(Job(v, imp_db.Program(title=title, short=a.desc, details=det, genres=_genres(a.genre), channel=channel,
                                               start=start, wide=info.wide, station=station), info))
-        res = run(target, jobs, opts, log=lambda s: print(s, flush=True),
+        res = run(target, jobs, opts, log=emit,
                   progress=lambda f, t: print(f"\r  {f * 100:5.1f}%  {t}      ", end="", file=sys.stderr, flush=True))
         print(file=sys.stderr)
         for r in res:
             if r["rec_path"]:
-                print(f"登録: {r['rec_path']}  「{r['title']}」  {r['duration'] // 60}分{r['duration'] % 60}秒  (API id {r['api_id']})")
+                emit(f"登録: {r['rec_path']}  「{r['title']}」  {r['duration'] // 60}分{r['duration'] % 60}秒  (API id {r['api_id']})")
             if r.get("set_path"):
-                print(f"セット: {r['set_path']}  「{r['title']}」")
+                emit(f"セット: {r['set_path']}  「{r['title']}」")
         return 0
     except (RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, imp_set.SetError, ValueError) as e:
         print(f"\nエラー: {e}", file=sys.stderr)
+        logfile.write(f"エラー: {e}")
         return 1
     except Cancelled as e:
         print(f"\n{e}", file=sys.stderr)
+        logfile.write(str(e))
         return 130
 
 

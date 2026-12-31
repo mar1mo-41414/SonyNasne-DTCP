@@ -29,6 +29,7 @@ from tkinter import filedialog, messagebox, ttk
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import imp_db       # noqa: E402
+import imp_log      # noqa: E402
 import imp_media    # noqa: E402
 import imp_run      # noqa: E402
 import imp_set      # noqa: E402
@@ -351,6 +352,7 @@ class ImportApp(tk.Tk):
         self.minsize(780, 760)
         self.q = queue.Queue()
         self.cancel_ev = threading.Event()
+        self.logfile = imp_log.LogFile()
         self.running = False
         self.jobs = []                                     # imp_run.Job
         self.stations = []                                 # 接続確認で得た、選べる放送局 (imp_db.Station)
@@ -367,6 +369,8 @@ class ImportApp(tk.Tk):
         self.v_thumbkey = tk.StringVar(value=st.get("thumbkey", ""))
         self.v_scripts = tk.StringVar(value=st.get("scripts", ""))
         self.v_restart = tk.BooleanVar(value=st.get("restart", True))
+        self.has_nvidia = imp_media.nvidia_available()
+        self.v_gpu = tk.BooleanVar(value=self.has_nvidia and st.get("gpu", False))
         self.v_saveset = tk.BooleanVar(value=st.get("saveset", False))          # 変換したセット (zip) を保存する
         self.v_savemode = tk.StringVar(value=st.get("savemode", "both") if st.get("savemode") in ("both", "only") else "both")
         self.v_savedir = tk.StringVar(value=st.get("savedir", ""))
@@ -501,6 +505,11 @@ class ImportApp(tk.Tk):
         ttk.Label(op, text="SonyNasne-debian の scripts/ (空欄で ../SonyNasne-debian/scripts を探します)", foreground="#666").grid(row=5, column=1, columnspan=2, sticky="w")
         self.cb_restart = ttk.Checkbutton(op, text="登録後に nasne を再起動する (DB の反映に必要。約 30 秒。録画・ダビング中は避ける)", variable=self.v_restart)
         self.cb_restart.grid(row=6, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        self.cb_gpu = ttk.Checkbutton(op, variable=self.v_gpu, text="NVIDIA GPU を使う (デコードとモバイル画質の変換。DR 画質は CPU)"
+                                      + ("" if self.has_nvidia else " — この PC では使えません"))
+        self.cb_gpu.grid(row=7, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        if not self.has_nvidia:
+            self.cb_gpu.state(["disabled"])
 
         rf = ttk.Frame(self)
         rf.grid(row=5, column=0, sticky="ew", **pad)
@@ -569,12 +578,13 @@ class ImportApp(tk.Tk):
         self.log.insert("end", s + "\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+        self.logfile.write(s)
 
     def _save(self):
         save_settings(dict(kind=self.v_kind.get(), host=self.v_host.get(), user=self.v_user.get(), key=self.v_key.get(),
                            port=self.v_port.get(), hdd=self.v_hdd.get(), sys1=self.v_sys1.get(), work=self.v_work.get(),
                            thumbkey=self.v_thumbkey.get(), scripts=self.v_scripts.get(), restart=bool(self.v_restart.get()),
-                           saveset=bool(self.v_saveset.get()), savemode=self.v_savemode.get(), savedir=self.v_savedir.get()))
+                           gpu=bool(self.v_gpu.get()), saveset=bool(self.v_saveset.get()), savemode=self.v_savemode.get(), savedir=self.v_savedir.get()))
 
     def _on_close(self):
         if self.running:
@@ -602,7 +612,8 @@ class ImportApp(tk.Tk):
 
     def make_options(self):
         o = imp_run.Options(nasne_scripts=self.v_scripts.get().strip() or None, thumb_key_file=self.v_thumbkey.get().strip() or None,
-                            work_dir=self.v_work.get().strip() or None, restart=bool(self.v_restart.get()))
+                            work_dir=self.v_work.get().strip() or None, restart=bool(self.v_restart.get()),
+                            gpu=bool(self.v_gpu.get()))
         if self.v_kind.get() == "hdd" and self.v_id.get().strip():
             o.dtcp_id = imp_run.parse_dtcp_id(self.v_id.get())
         return o

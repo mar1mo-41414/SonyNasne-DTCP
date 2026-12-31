@@ -41,6 +41,15 @@ def _tool(name):
     return p
 
 
+def nvidia_available():
+    """NVIDIA GPU で H.264 の変換 (NVENC) ができるか。一覧にあるだけでは使えないことがあるので、実際に少しだけ変換する。"""
+    try:
+        return subprocess.run([_tool("ffmpeg"), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=320x240:duration=0.2",
+                               "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, timeout=30).returncode == 0
+    except (MediaError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 # --------------------------------------------------------------------------- 入力動画の調査
 
 class SourceInfo:
@@ -153,8 +162,9 @@ def mpegts_args(station=None):
             "-mpegts_service_id", f"0x{svc:04x}", "-mpegts_transport_stream_id", f"0x{ts:04x}"]
 
 
-def build_cmd(info, kind, out_ts, plan=None, station=None):
-    """ffmpeg のコマンドを作る。kind: 'dr' | 'mobile'。station: 放送局 (imp_db.Station)。"""
+def build_cmd(info, kind, out_ts, plan=None, station=None, gpu=False):
+    """ffmpeg のコマンドを作る。kind: 'dr' | 'mobile'。station: 放送局 (imp_db.Station)。
+    gpu: NVIDIA GPU を使う (入力のデコードと、モバイルの H.264。DR の MPEG-2 は NVENC に無いので CPU)。"""
     if kind == "dr":
         w, h = fit(info.dar, 1440, 1080, 4 / 3)
         vf = (f"scale={w}:{h}:flags=lanczos,pad=1440:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=4/3,"
@@ -168,8 +178,13 @@ def build_cmd(info, kind, out_ts, plan=None, station=None):
               f"fps=30000/1001,format=yuv420p")
         venc = ["-c:v", "libx264", "-profile:v", "main", "-level", "3.0", "-preset", "medium", "-b:v", "1500k",
                 "-maxrate", "1800k", "-bufsize", "2400k", "-g", "45", "-keyint_min", "45", "-sc_threshold", "0", "-bf", "2"]
+        if gpu:                                            # 上の libx264 と同じ形 (45 フレームごとの IDR、同じレート)
+            venc = ["-c:v", "h264_nvenc", "-profile:v", "main", "-level", "3.0", "-preset", "p5", "-rc", "vbr", "-b:v", "1500k",
+                    "-maxrate", "1800k", "-bufsize", "2400k", "-g", "45", "-bf", "2", "-b_ref_mode", "0",
+                    "-no-scenecut", "1", "-forced-idr", "1", "-strict_gop", "1"]
         aud, mux = AUDIO_MOBILE, MUX_MOBILE
-    cmd = [_tool("ffmpeg"), "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i", info.path]
+    cmd = [_tool("ffmpeg"), "-nostdin", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"]
+    cmd += (["-hwaccel", "cuda"] if gpu else []) + ["-i", info.path]    # 非対応の形式は、ffmpeg が CPU でのデコードに切り替える
     if not info.has_audio:                                         # 音声の無い動画には、無音の音声を足す
         cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
         maps = ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
@@ -206,12 +221,12 @@ def run_ffmpeg(cmd, duration, progress=None, cancel=None):
     errf.close()
 
 
-def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=None):
+def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=None, gpu=False):
     """動画から、公式アプリで音が出る形の 188 バイト TS を作る (ffmpeg → PMT 差し替え + ADTS ID)。"""
     raw = out_ts + ".raw"
     program = station.svc_id if station is not None else ts_stream.fix_ts.PROGRAM
     try:
-        run_ffmpeg(build_cmd(info, kind, raw, plan, station), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel)
+        run_ffmpeg(build_cmd(info, kind, raw, plan, station, gpu), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel)
         try:
             ts_stream.process(raw, out_ts, kind, progress=(lambda a, b: progress(0.9 + 0.1 * a / b)) if progress else None, cancel=cancel,
                               program=program)
