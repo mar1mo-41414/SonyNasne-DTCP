@@ -158,9 +158,9 @@ def build_cmd(info, kind, out_ts, plan=None, station=None):
     if kind == "dr":
         w, h = fit(info.dar, 1440, 1080, 4 / 3)
         vf = (f"scale={w}:{h}:flags=lanczos,pad=1440:1080:(ow-iw)/2:(oh-ih)/2:black,setsar=4/3,"
-              f"fps=30000/1001,format=yuv420p")
+              f"fps=30000/1001,format=yuv420p,setfield=tff")            # 放送と同じトップフィールド先行
         venc = ["-c:v", "mpeg2video", "-profile:v", "main", "-b:v", str(plan["vbr"]), "-maxrate", str(plan["vmax"]),
-                "-bufsize", str(plan["vmax"] * 2 // 3), "-g", "15", "-bf", "2", "-flags", "+ildct+ilme", "-top", "1"]
+                "-bufsize", str(plan["vmax"] * 2 // 3), "-g", "15", "-bf", "2", "-flags", "+ildct+ilme"]
         aud, mux = AUDIO_DR, plan["mux"]
     else:
         w, h = fit(info.dar, 704, 480, 40 / 33)
