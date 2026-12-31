@@ -120,7 +120,7 @@ def preflight(target, opts):
     "stations": 選べる放送局 (imp_db.Station) の一覧}"""
     target.check()
     mod = load_mod(opts)
-    db = imp_db.BucketDb.load(target, mod)
+    db = imp_db.Library(target, mod)
     read_dtcp_id(target, opts)                           # 取れるかだけ確かめる (値は保持・表示しない)
     try:
         nt.find_key(opts.thumb_key_file)
@@ -135,7 +135,7 @@ def preflight(target, opts):
         except KeyError:
             pass
     return {"listing": db.listing(), "busy": busy, "free": target.free_bytes(), "thumb": thumb, "count": target.api_count(),
-            "gens": db.gens, "stations": imp_db.merge_stations(api, imp_db.stations_from_db(db))}
+            "gens": db.dbs[imp_db.BUCKET].gens, "stations": imp_db.merge_stations(api, imp_db.stations_from_db(db))}
 
 
 # --------------------------------------------------------------------------- 進み具合
@@ -228,7 +228,7 @@ def ts_part(ts, mux):
     return dict(size=n * 192, index=0, dur=int(n * 188 * 8 / mux))
 
 
-def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None):
+def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None):
     """動画 (またはセット) 1 本を用意する。
 
     動画なら DR・モバイルに変換して、188 バイトの TS・索引・サムネイルを作る。セットなら zip から取り出す。
@@ -243,7 +243,7 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, 
     stage = os.path.join(work, "stage")
     tmp = os.path.join(work, "tmp")
     os.makedirs(tmp, exist_ok=True)
-    pre = f"{imp_db.BUCKET}/{group}" if send else None
+    pre = f"{bucket_db.bucket}/{group}" if send else None
     rec_disk = None
     if send:
         os.makedirs(os.path.join(stage, pre), exist_ok=True)
@@ -325,7 +325,7 @@ def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, 
     start = prog.start or info.mtime
     entry = imp_db.make_entry(prog, pre, db.next_cont_id(start), db.next_evt_id(), start, parts["dr"], parts["mo"], thumb_size)
     with open(os.path.join(stage, pre, "ffffffff.dat"), "wb") as f:
-        f.write(mod.build(imp_db.group_file(db.root, entry), level=9, pad=0))
+        f.write(mod.build(imp_db.group_file(bucket_db.root, entry), level=9, pad=0))
     rels.append(f"{pre}/ffffffff.dat")
     return rels, entry, parts
 
@@ -395,8 +395,8 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             thumb_key = nt.find_key(opts.thumb_key_file)
         except nt.KeyNotFound:
             pass
-        db = imp_db.BucketDb.load(target, mod)
-        log(f"録画 DB を読み込みました (世代 {max(db.gens)}、{len(db.entries())} 件)")
+        db = imp_db.Library(target, mod)
+        log(f"録画 DB を読み込みました ({len(db.dbs)} バケット、{len(db.entries())} 件)")
         busy = [ci.findtext("rec_path") for ci in db.entries() if (ci.findtext("rec_stat") or "Idle") != "Idle"]
         if busy and not opts.allow_busy and target.kind == "ssh" and opts.restart:
             raise RunError("録画中の番組があります。本体の再起動で録画が切れるので、終わってからやり直してください")
@@ -439,35 +439,41 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
         if shutil.disk_usage(opts.save_dir).free < sneed:
             raise RunError(f"セットの保存先の空きが足りません (約 {sneed / 2**30:.1f} GiB 必要): {opts.save_dir}")
 
-    # DB の控え
-    bdir = None
+    # DB の控え (書き込むバケットが決まった時点で、そのバケットの分を取る)
+    bdir, backed, used_dbs = None, set(), {}
     if send:
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        bdir = os.path.join(opts.backup_dir, stamp, imp_db.BUCKET)
-        os.makedirs(bdir, exist_ok=True)
+        bdir = os.path.join(opts.backup_dir, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+
+    def backup(bucket):
+        if bucket in backed:
+            return
+        dst = os.path.join(bdir, bucket)
+        os.makedirs(dst, exist_ok=True)
         for n in imp_db.FACE_GEN + imp_db.FACE_DB:
-            with open(os.path.join(bdir, n), "wb") as f:
-                f.write(target.read(f"{imp_db.BUCKET}/{n}"))
+            with open(os.path.join(dst, n), "wb") as f:
+                f.write(target.read(f"{bucket}/{n}"))
+        backed.add(bucket)
         imp_target.give_to_invoker(imp_target.DATA_DIR)          # sudo で動かしたとき、控えを起動した本人のものにする
-        log(f"DB の控えを保存しました: {os.path.dirname(bdir)}")
+        log(f"DB の控えを保存しました: {dst}")
 
     work = tempfile.mkdtemp(prefix="nasne-import-", dir=work_base)
     stage = os.path.join(work, "stage")
-    created, added, results, committed, saved_paths = [], [], [], False, []
+    created, added, results, committed, saved_paths = [], [], [], set(), []
     try:
         for i, job in enumerate(jobs):
             P.start_job(i, "set" if job.is_set else ("video+save" if save and send else "save-only" if not send else "video"))
             log(f"[{i + 1}/{len(jobs)}] {os.path.basename(job.path)} → 「{job.program.title}」")
             if not job.program.start:
                 job.program.start = job.info.mtime
-            group = None
+            group = bucket_db = None
             if send:
-                taken = list(target.listdir(imp_db.BUCKET)) + [c.split("/")[1] for c in created]
-                group = db.next_group(taken)
+                bucket_db, group = db.allocate()
+                backup(bucket_db.bucket)
+                used_dbs[bucket_db.bucket] = bucket_db
             saver = imp_set.SetWriter(opts.save_dir, job.program.title) if (save and not job.is_set) else None
             saved = None
             try:
-                rels, entry, parts = prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver)
+                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver)
                 if saver is not None:
                     saved = saver.close(job.program, job.info)
                     saved_paths.append(saved)
@@ -486,7 +492,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             total = sum(os.path.getsize(os.path.join(stage, r)) for r in rels if not r.endswith("/"))
             dest, verb = ("HDD", "書き込み") if target.kind == "local" else ("nasne", "転送")
             log(f"  {dest} へ{verb} ({total / 2**20:.0f} MiB)")
-            created.append(f"{imp_db.BUCKET}/{group}")
+            created.append(f"{bucket_db.bucket}/{group}")
             target.put_tree(stage, rels, lambda n: P.stage("up", 0.95 * n / max(1, total), f"{dest} へ{verb}中"), cancel)
             log("  MD5 を照合")
             want = local_md5s(stage, rels, cancel)
@@ -495,49 +501,56 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
                 if got.get(r) != h:
                     raise RunError(f"{verb}んだファイルが一致しません: {r}" if verb == "書き込み" else f"転送したファイルが一致しません: {r}")
             P.stage("up", 1.0, f"{verb}完了")
-            shutil.rmtree(os.path.join(stage, imp_db.BUCKET, group), ignore_errors=True)
-            db.add(entry)
-            added.append((f"{imp_db.BUCKET}/{group}", entry))
+            shutil.rmtree(os.path.join(stage, bucket_db.bucket, group), ignore_errors=True)
+            bucket_db.add(entry)
+            added.append((f"{bucket_db.bucket}/{group}", entry))
             cid = entry.findtext("cont_id")
-            res.update(rec_path=f"{imp_db.BUCKET}/{group}", cont_id=cid, api_id=f"{int(cid[:8], 16)}{int(cid[8:], 16):010d}")
+            res.update(rec_path=f"{bucket_db.bucket}/{group}", cont_id=cid, api_id=f"{int(cid[:8], 16)}{int(cid[8:], 16):010d}")
             results.append(res)
-            log(f"  録画 {imp_db.BUCKET}/{group} を送りました")
+            log(f"  録画 {bucket_db.bucket}/{group} を送りました")
 
         if send:
-            # DB が変わっていないか (再生で FW が書き換えることがある)
-            gens = imp_db.BucketDb.read_gens(target)
-            if gens != db.raw_gens:
-                log("変換中に DB が更新されていました。読み直して反映します")
-                db = imp_db.BucketDb.load(target, mod)
-                used = db.used_paths()
-                ids = {c.findtext("cont_id") for c in db.entries()}
-                for p, e in added:
-                    if p in used or e.findtext("cont_id") in ids:
-                        raise RunError(f"変換中に同じ番号の録画が作られました ({p})。もう一度実行してください")
-                    db.add(e)
-            face, dbb, genb = db.serialize()
+            # 先に全バケットの内容を確定してから、まとめて書く
+            writes = []
+            for b, bdb in sorted(used_dbs.items()):
+                mine = [(p, e) for p, e in added if p.startswith(b + "/")]
+                # DB が変わっていないか (再生で FW が書き換えることがある)
+                if imp_db.BucketDb.read_gens(target, b) != bdb.raw_gens:
+                    log(f"変換中に DB (バケット {b}) が更新されていました。読み直して反映します")
+                    bdb = imp_db.BucketDb.load(target, mod, b)
+                    used = bdb.used_paths()
+                    ids = {c.findtext("cont_id") for c in bdb.entries()}
+                    for p, e in mine:
+                        if p in used or e.findtext("cont_id") in ids:
+                            raise RunError(f"変換中に同じ番号の録画が作られました ({p})。もう一度実行してください")
+                        bdb.add(e)
+                    if len(bdb.entries()) > imp_db.BUCKET_SIZE:
+                        raise RunError(f"変換中にバケット {b} が埋まりました。もう一度実行してください")
+                writes.append((b, mine, bdb.serialize()))
             log("録画 DB を書き込みます")
             if cancel is not None and cancel():
                 raise Cancelled("中止しました")
-            target.write(f"{imp_db.BUCKET}/{imp_db.FACE_DB[face]}", dbb)
-            target.write(f"{imp_db.BUCKET}/{imp_db.FACE_GEN[face]}", genb)
-            committed = True
+            for b, mine, (face, dbb, genb) in writes:
+                target.write(f"{b}/{imp_db.FACE_DB[face]}", dbb)
+                target.write(f"{b}/{imp_db.FACE_GEN[face]}", genb)
+                committed.update(p for p, _ in mine)
 
-            # 読み戻して確かめる
-            chk = imp_db.BucketDb.load(target, mod)
-            have = chk.used_paths()
-            for p, _ in added:
-                if p not in have:
-                    raise RunError(f"DB を書いたのに {p} が読み戻せません。控え ({os.path.dirname(bdir)}) から戻してください")
-            log(f"DB を確認しました (世代 {max(chk.gens)}、{len(chk.entries())} 件)")
+                # 読み戻して確かめる
+                chk = imp_db.BucketDb.load(target, mod, b)
+                have = chk.used_paths()
+                for p, _ in mine:
+                    if p not in have:
+                        raise RunError(f"DB を書いたのに {p} が読み戻せません。控え ({bdir}) から戻してください")
+                log(f"DB を確認しました (バケット {b}、世代 {max(chk.gens)}、{len(chk.entries())} 件)")
     except BaseException:
-        if send and not committed:
-            for p in created:
+        orphans = [p for p in created if p not in committed]        # DB に載せていないものだけ消す
+        if send and orphans:
+            for p in orphans:
                 try:
                     target.remove_group(p)
                 except Exception:
                     pass
-            if created:
+            if orphans:
                 log("途中まで送ったファイルを削除しました")
         if saved_paths:
             log("保存済みのセットは残してあります: " + "、".join(saved_paths))

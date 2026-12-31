@@ -355,7 +355,19 @@ class TestDb(Base):
             seen_c.add(cid); seen_e.add(eid); seen_g.add(g)
             db.add(imp_db.make_entry(prog, f"00/{g}", cid, eid, 1798545600, dict(size=1, index=1, dur=1), dict(size=1, index=1, dur=1), 0))
         self.assertEqual(sorted(seen_g), ["00", "01", "02", "03", "04"])
-        self.assertEqual(db.next_group(["09"]), "10")                 # ディスク上に残るフォルダも避ける
+        self.assertEqual(db.next_group(["05"]), "06")                 # ディスク上に残るフォルダも避ける
+        self.assertIsNone(db.free_group([f"{n:02d}" for n in range(32)]))
+
+    def test_full_bucket_moves_to_next(self):
+        root = make_hdd(self.tmp)
+        base = os.path.join(root, imp_target.ROOT_DIR)
+        shutil.copytree(os.path.join(base, "00"), os.path.join(base, "01"))
+        for n in range(33):                                     # 00 は 32 件を超えるフォルダがある (実機で起きた状態)
+            os.makedirs(os.path.join(base, "00", f"{n:02d}"))
+        lib = imp_db.Library(imp_target.LocalTarget(root), MOD)
+        db, g = lib.allocate()
+        self.assertEqual((db.bucket, g), ("01", "00"))
+        self.assertEqual(lib.allocate()[1], "01")
 
     def test_check_fit_rejects_full_db(self):
         t = imp_target.LocalTarget(make_hdd(self.tmp))

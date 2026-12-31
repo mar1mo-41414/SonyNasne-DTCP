@@ -110,6 +110,10 @@ class Target:
     def describe(self):
         raise NotImplementedError
 
+    def bucket_dirs(self):
+        """{バケット: そこにある番号フォルダの集合}。"""
+        return {b: {d for d in self.listdir(b) if re.fullmatch(r"\d\d", d)} for b in self.listdir("") if re.fullmatch(r"\d\d", b)}
+
     def api_count(self):
         """公式 API の録画件数 (取れない対象は None)。"""
         return None
@@ -160,7 +164,7 @@ class LocalTarget(Target):
 
     def listdir(self, rel):
         try:
-            return sorted(os.listdir(self._p(rel)))
+            return sorted(os.listdir(self._p(rel) if rel else self.base))
         except OSError:
             return []
 
@@ -314,8 +318,17 @@ class SshTarget(Target):
         self._run(f"mkdir -p \"$(dirname {q})\" && cat > {q}", data=data)
 
     def listdir(self, rel):
-        p = self._run(f"ls -1 {self._q(rel)} 2>/dev/null", check=False)
+        p = self._run(f"ls -1 {self._q(rel) if rel else self.base} 2>/dev/null", check=False)
         return sorted(x for x in p.stdout.decode("utf-8", "replace").split("\n") if x)
+
+    def bucket_dirs(self):
+        """1 回の接続でまとめて調べる (バケットは 96 個あるので、1 個ずつ ls すると 1 分ほどかかる)。"""
+        p = self._run(f"cd {self.base} && ls -d [0-9][0-9] [0-9][0-9]/[0-9][0-9] 2>/dev/null", check=False)
+        out = {}
+        for line in p.stdout.decode("utf-8", "replace").split():
+            b, _, g = line.partition("/")
+            out.setdefault(b, set()).update([g] if g else [])
+        return out
 
     def exists(self, rel):
         return self._run(f"test -e {self._q(rel)}", check=False).returncode == 0

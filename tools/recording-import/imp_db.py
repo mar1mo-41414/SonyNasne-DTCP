@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "dat-decrypt"))
 import nasne_list_recordings as nlr        # noqa: E402  (DB モジュールの読み込み)
 
 BUCKET = "00"
+BUCKET_SIZE = 32        # 公式 FW が 1 バケットで扱う録画数 (番号 00〜31)。これを超えた分は一覧に出ない
 FACE_GEN = ("000000010.dat", "000000110.dat")
 FACE_DB = ("000000011.dat", "000000111.dat")
 DB_SIZE = 51200
@@ -269,6 +270,7 @@ class BucketDb:
 
     def __init__(self, mod, root, gens, newest, raw_gens):
         self.mod, self.root, self.gens, self.newest, self.raw_gens = mod, root, gens, newest, raw_gens
+        self.bucket, self.verified = BUCKET, False
 
     @staticmethod
     def read_gens(target, bucket=BUCKET):
@@ -284,7 +286,7 @@ class BucketDb:
         return gens
 
     @classmethod
-    def load(cls, target, mod, bucket=BUCKET):
+    def load(cls, target, mod, bucket=BUCKET, verify=True):
         gens = cls.read_gens(target, bucket)
         if gens[0] == gens[1]:
             raise DbError("2 面の世代が同じです (想定外)")
@@ -303,11 +305,13 @@ class BucketDb:
         # 往復の確認: 書き直しても元と同じになる形式だけを扱う (想定外の FW・形式で壊さないため)
         if xml != xml_bytes(root) and xml != xml_bytes(root, quot=False):          # FW の書き方か、このツールの以前の版の書き方
             raise DbError("この DB の XML は想定した書き方ではありません (対応外の FW かもしれません)")
-        if mod.build(xml, level=9, pad=DB_SIZE) != raw:
+        if verify and mod.build(xml, level=9, pad=DB_SIZE) != raw:       # 遅いので、書き込むバケットだけで確かめる
             raise DbError("この DB は、再暗号化しても元と一致しません (対応外の FW かもしれません)")
         if root.find("cont_inf_tbl") is None:
             raise DbError("DB に cont_inf_tbl がありません")
-        return cls(mod, root, gens, newest, list(gens))
+        db = cls(mod, root, gens, newest, list(gens))
+        db.bucket, db.verified = bucket, verify
+        return db
 
     @property
     def table(self):
@@ -327,20 +331,27 @@ class BucketDb:
     def used_paths(self):
         return {ci.findtext("rec_path") for ci in self.entries()}
 
-    def next_group(self, existing_dirs=()):
-        """未使用のグループ番号 (2 桁) を返す。DB の最大 + 1 (ディスク上に残るフォルダも避ける)。"""
-        nums = []
+    def free_group(self, existing_dirs=()):
+        """空いている番号 (00〜31) の最小値。このバケットに空きが無ければ None。ディスク上に残るフォルダも避ける。"""
+        if len(self.entries()) >= BUCKET_SIZE:
+            return None
+        taken = set(existing_dirs)
         for p in self.used_paths():
-            m = re.fullmatch(BUCKET + r"/(\d\d)", p or "")
+            m = re.fullmatch(self.bucket + r"/(\d\d)", p or "")
             if m:
-                nums.append(int(m.group(1)))
-        for d in existing_dirs:
-            if re.fullmatch(r"\d\d", d):
-                nums.append(int(d))
-        n = (max(nums) + 1) if nums else 0
-        if n > 99:
-            raise DbError("グループ番号が 99 を超えます")
-        return f"{n:02d}"
+                taken.add(m.group(1))
+        return next((f"{n:02d}" for n in range(BUCKET_SIZE) if f"{n:02d}" not in taken), None)
+
+    def next_group(self, existing_dirs=()):
+        g = self.free_group(existing_dirs)
+        if g is None:
+            raise DbError(f"バケット {self.bucket} に空きがありません")
+        return g
+
+    def clone(self):
+        c = BucketDb(self.mod, copy.deepcopy(self.root), self.gens, self.newest, self.raw_gens)
+        c.bucket, c.verified = self.bucket, self.verified
+        return c
 
     def next_cont_id(self, start):
         used = {ci.findtext("cont_id") for ci in self.entries()}
@@ -366,7 +377,7 @@ class BucketDb:
 
     def check_fit(self, programs):
         """これから足す番組を全部入れても、DB の容量 (51200 バイト) に収まるか。変換を始める前に確かめる (収まらなければ DbError)。"""
-        trial = BucketDb(self.mod, copy.deepcopy(self.root), self.gens, self.newest, self.raw_gens)
+        trial = self.clone()
         size = dict(size=1, index=1, dur=1)
         for i, prog in enumerate(programs):
             trial.add(make_entry(prog, f"{BUCKET}/99", trial.next_cont_id(1000 + i), trial.next_evt_id(), 1000 + i, size, size, 1))
@@ -381,3 +392,60 @@ class BucketDb:
         except ValueError:
             raise DbError("録画 DB の容量の上限を超えます (録画の件数が多すぎます)")
         return face, db, b"\x00\x00\x00\x00" + new_gen.to_bytes(4, "little")
+
+
+class Library:
+    """全バケットをまとめて扱う。録画があるバケットを読み込み、空きのあるバケットを若い順に選ぶ。"""
+
+    def __init__(self, target, mod):
+        self.target, self.mod = target, mod
+        self.dirs = target.bucket_dirs()
+        self.dirs.setdefault(BUCKET, set())
+        self.dbs = {b: BucketDb.load(target, mod, b, verify=False) for b in sorted(self.dirs) if b == BUCKET or self.dirs[b]}
+
+    def entries(self):
+        return [e for b in sorted(self.dbs) for e in self.dbs[b].entries()]
+
+    def listing(self):
+        return [x for b in sorted(self.dbs) for x in self.dbs[b].listing()]
+
+    def next_cont_id(self, start):
+        used = {ci.findtext("cont_id") for ci in self.entries()}        # 録画の ID はバケットをまたいで重ならないようにする
+        seq = 1
+        while f"{start:08x}{seq:08x}" in used:
+            seq += 1
+        return f"{start:08x}{seq:08x}"
+
+    def next_evt_id(self):
+        used = {(ci.findtext(t) or "").lower() for ci in self.entries() for t in ("actual_evt_id", "evt_inf_tbl/evt_inf/evt_id")}
+        n = 0x1001
+        while f"{n:04x}" in used:
+            n += 1
+        return f"{n:04x}"
+
+    def allocate(self):
+        """(バケット DB, 番号) を返し、その番号を使用中にする。"""
+        for b in sorted(self.dirs):
+            db = self.dbs.get(b) or BucketDb.load(self.target, self.mod, b, verify=False)
+            g = db.free_group(self.dirs[b])
+            if g is not None:
+                if not db.verified:                                      # 書き込むバケットは、往復の確認までする
+                    db = BucketDb.load(self.target, self.mod, b)
+                self.dbs[b] = db
+                self.dirs[b].add(g)
+                return db, g
+        raise DbError("どのバケットにも空きがありません (録画の上限)")
+
+    def check_fit(self, programs):
+        """BucketDb.check_fit の全バケット版。実際と同じ順に割り当てて、書き出せるかを確かめる。"""
+        trial = copy.copy(self)
+        trial.dirs = {b: set(d) for b, d in self.dirs.items()}
+        trial.dbs = {b: d.clone() for b, d in self.dbs.items()}
+        size = dict(size=1, index=1, dur=1)
+        used = {}
+        for i, prog in enumerate(programs):
+            db, g = trial.allocate()
+            db.add(make_entry(prog, f"{db.bucket}/{g}", trial.next_cont_id(1000 + i), trial.next_evt_id(), 1000 + i, size, size, 1))
+            used[db.bucket] = db
+        for db in used.values():
+            db.serialize()
