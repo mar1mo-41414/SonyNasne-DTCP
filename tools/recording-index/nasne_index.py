@@ -13,6 +13,10 @@
   005.dat   = [画質, 1, PTS/2, 0, 最初のキーフレームのパケット番号, 画質の定数...]
 すべてビッグエンディアン。パケット番号は 188B の TS パケット単位 (録画本体の 192B 形式でも同じ番号)。
 DR では実録画が最後のキーフレームを索引に含めなかった (含める条件は未解明)。ここでは含める。
+
+公式アプリ (torne mobile) は、モバイル画質の索引の「後ろから 2 番目のキーフレームの時刻」を総時間にして、そこまでしか再生しない
+(本物の録画でも約 2 秒短い。docs/62 §15.11)。extend_tail() は、モバイルの索引の末尾に、位置が 1 つずつ増える 2 個の終端の目印を足して、
+総時間を実際の終わりまで延ばす (映像は変えない)。
 """
 import struct, subprocess
 
@@ -111,6 +115,62 @@ def make_index(ts_path, kind):
     kf = keyframes(ts_path)
     files = build_tables(kf, pmt_section(ts_path), kind)
     return files, dict(keyframes=len(kf))
+
+
+TABLE_FILES = ("001.dat", "001_3.dat", "001_4_0.dat", "001_5_0.dat")      # キーフレームの表から作り直すファイル
+TAIL_MARGIN = 0.12                 # 終端の目印 1 個目を、実際の終わりからどれだけ後ろに置くか (秒)
+TAIL_STEP = 1.5                    # 終端の目印 2 個目は、1 個目からこれだけ後ろ (秒。モバイルのキーフレーム間隔)
+
+
+def decode_keyframes(files):
+    """索引 (001_4_0・001_5_0) から [(パケット番号, PTS)] を復元する。PTS の下位 9 ビットは索引に無いので 0 になる。
+
+    build_tables が使うのは PTS の上位だけなので、decode_keyframes → build_tables で、表のファイルは元と同じバイト列に戻る。
+    """
+    f4, f5 = files["001_4_0.dat"], files["001_5_0.dat"]
+    rows = [(struct.unpack(">I", f4[i:i + 4])[0], struct.unpack(">I", f4[i + 4:i + 8])[0]) for i in range(0, len(f4), 8)]
+    kf, v, r = [], 0, 0
+    for j in range(len(f5) // 4):
+        w = struct.unpack(">I", f5[j * 4:j * 4 + 4])[0]
+        while r + 1 < len(rows) and (rows[r + 1][0] >> 14) <= j:
+            r += 1
+        pkt = (rows[r][1] & 0xFFFE0000) | (w & 0x1FFFF)
+        if j == 0:
+            v = ((rows[0][0] & 0x3FFF) << 10) | (w >> 17)           # PTS>>9 (粗い表の PTS>>19 と、細かい表の 11 ビットは 1 ビット重なる)
+        else:
+            base = v - (v & 0x7FF) + (w >> 17)
+            v = base + 0x800 if base < v else base
+        kf.append((pkt, v << 9))
+    return kf
+
+
+def extend_tail(files, kind, total_packets, end_sec):
+    """索引の末尾に、位置が増えていく 2 個の終端の目印 (実際の終わりより後の時刻のキーフレーム) を足す。映像・DB は変えない。
+
+    公式アプリは、総時間を「後ろから 2 番目のキーフレームの時刻」にする (5 本の実測と、索引を短くした実験で確認)。
+    そのため 2 個足し、1 個目を実際の終わり (end_sec、最初のキーフレームからの秒) の少し後ろにする。
+    位置は最後の本物のキーフレームの +1、+2 パケット。位置が重なる足し方は、公式アプリが再生の開始直後にエラーにした。
+    本体は、DMS の長さ (DB) より後ろの時刻のシークを断るので、目印の位置に飛ぶことは無い。
+
+    files: 作った索引 {名前: bytes} (kind = "mobile" を想定)。total_packets: 本体の TS パケット数 (188B 単位)。
+    戻り値: (索引, 足したか)。表を作り直しても元と一致しない・足す余地が無い・すでに足してあるときは、元の索引をそのまま返す (False)。
+    """
+    pmt_len = struct.unpack(">I", files["000_1.dat"][16:20])[0] >> 16
+    pmt = files["000_2.dat"][:pmt_len]
+    kf = decode_keyframes(files)
+    again = build_tables(kf, pmt, kind)
+    if any(again[n] != files[n] for n in TABLE_FILES):
+        return files, False
+    if len(kf) >= 3 and kf[-1][0] - kf[-2][0] == 1:                       # 本物のキーフレームは 1 パケットでは終わらない = すでに足してある
+        return files, False
+    pts0, (last_pkt, last_pts) = kf[0][1], kf[-1]
+    e1 = max(pts0 + int(round((end_sec + TAIL_MARGIN) * 90000)), last_pts + int(round(TAIL_MARGIN * 90000)))
+    e2 = e1 + int(round(TAIL_STEP * 90000))
+    if last_pkt + 2 >= total_packets or e1 - last_pts >= 0x7FF * 512 // 2:              # 位置を足す余地が無い / 時刻の差が細かい表に収まらない
+        return files, False
+    out = dict(files)
+    out.update({n: build_tables(kf + [(last_pkt + 1, e1), (last_pkt + 2, e2)], pmt, kind)[n] for n in TABLE_FILES})
+    return out, True
 
 
 def index_size(files):

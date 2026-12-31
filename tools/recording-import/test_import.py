@@ -34,6 +34,7 @@ import imp_run      # noqa: E402
 import imp_set      # noqa: E402
 import imp_target   # noqa: E402
 import nasne_dat_decrypt as dd   # noqa: E402
+import nasne_index as ni   # noqa: E402
 import nasne_thumb as nt   # noqa: E402
 import ts_stream    # noqa: E402
 import fix_ts       # noqa: E402
@@ -316,6 +317,72 @@ class TestSplitBody(Base):
 # --------------------------------------------------------------------------- DB
 
 @unittest.skipIf(MOD is None, "SonyNasne-debian の scripts/ が見つからない")
+class TestTailIndex(Base):
+    """モバイル画質の索引の末尾に足す、終端の目印 (公式アプリの総時間を実際の終わりまで延ばす。docs/62 §15.11)。"""
+
+    PMT = bytes(range(40))
+
+    def make(self, n=200, start_pts=130000, step=135000, first_pkt=100, pkts=3000):
+        """キーフレーム n 個 (1.5 秒間隔) の索引。パケット番号が 2^17 の境界を、PTS が 2^19 の境界を何度もまたぐ。"""
+        kf = [(first_pkt + i * pkts, start_pts + i * step) for i in range(n)]
+        files = ni.build_tables(kf, self.PMT, "mobile")
+        return kf, files, kf[-1][0] + 1000          # 最後のキーフレームの後に 1000 パケットある
+
+    def test_decode_gives_back_the_same_tables(self):
+        kf, files, _ = self.make()
+        got = ni.decode_keyframes(files)
+        self.assertEqual([p for p, _ in got], [p for p, _ in kf])
+        self.assertEqual([t >> 9 for _, t in got], [t >> 9 for _, t in kf])
+        again = ni.build_tables(got, self.PMT, "mobile")
+        self.assertTrue(all(again[n] == files[n] for n in ni.TABLE_FILES))
+
+    def test_two_marks_after_the_real_end(self):
+        kf, files, total = self.make()
+        end = (kf[-1][1] - kf[0][1]) / 90000 + 0.4              # 最後のキーフレームの 0.4 秒後が実際の終わり
+        out, added = ni.extend_tail(files, "mobile", total, end)
+        self.assertTrue(added)
+        got = ni.decode_keyframes(out)
+        self.assertEqual(len(got), len(kf) + 2)
+        self.assertEqual([p for p, _ in got[:-2]], [p for p, _ in kf])                     # 本物は変わらない
+        self.assertEqual([p for p, _ in got[-3:]], [kf[-1][0], kf[-1][0] + 1, kf[-1][0] + 2])      # 位置は 1 つずつ増える (重ならない)
+        t = [(x - kf[0][1]) / 90000 for _, x in got]
+        self.assertGreaterEqual(t[-2], end)                                                # 後ろから 2 番目 (= 公式の総時間) が実際の終わり以降
+        self.assertAlmostEqual(t[-2], end + ni.TAIL_MARGIN, places=1)
+        self.assertAlmostEqual(t[-1] - t[-2], ni.TAIL_STEP, places=1)
+        # 表以外 (PMT・005) は変えない。表の大きさは足した 2 個ぶん
+        self.assertTrue(all(out[n] == files[n] for n in files if n not in ni.TABLE_FILES))
+        self.assertEqual(len(out["001_5_0.dat"]), len(files["001_5_0.dat"]) + 8)
+        self.assertEqual(out["001.dat"][:16], out["001_3.dat"])
+        self.assertEqual(ni.index_size(out), ni.index_size(files) + len(out["001.dat"]) - len(files["001.dat"]) + len(out["001_3.dat"]) - len(files["001_3.dat"])
+                         + len(out["001_4_0.dat"]) - len(files["001_4_0.dat"]) + len(out["001_5_0.dat"]) - len(files["001_5_0.dat"]))
+
+    def test_mark_is_after_the_last_keyframe_even_if_end_is_early(self):
+        kf, files, total = self.make()
+        out, added = ni.extend_tail(files, "mobile", total, 0.0)
+        got = ni.decode_keyframes(out)
+        self.assertTrue(added)
+        self.assertGreater(got[-2][1], kf[-1][1])
+
+    def test_not_added_twice(self):
+        _, files, total = self.make()
+        once, a1 = ni.extend_tail(files, "mobile", total, 297.0)
+        twice, a2 = ni.extend_tail(once, "mobile", total, 297.0)
+        self.assertTrue(a1)
+        self.assertFalse(a2)
+        self.assertEqual(twice, once)
+
+    def test_left_alone_when_there_is_no_room_or_the_tables_do_not_round_trip(self):
+        kf, files, _ = self.make()
+        out, added = ni.extend_tail(files, "mobile", kf[-1][0] + 2, 297.0)           # 位置を 2 つ足せない
+        self.assertFalse(added)
+        self.assertEqual(out, files)
+        bad = dict(files)
+        bad["001_5_0.dat"] = files["001_5_0.dat"][:-4] + b"\xff\xff\xff\xff"          # 作り直しても一致しない表
+        out, added = ni.extend_tail(bad, "mobile", kf[-1][0] + 1000, 297.0)
+        self.assertFalse(added)
+        self.assertIs(out, bad)
+
+
 class TestDb(Base):
     def test_roundtrip_and_new_face(self):
         root = make_hdd(self.tmp)
@@ -671,6 +738,42 @@ class TestEndToEnd(Base):
         cmd = imp_media.build_cmd(j.info, "dr", "o.ts", imp_media.dr_plan(j.info.out_duration))
         self.assertNotIn("-af", cmd)
         self.assertIn("-shortest", cmd)
+
+    def mobile_index(self, group="00"):
+        d = os.path.join(self.root, imp_target.ROOT_DIR, "00", group, "0004", "0001")
+        files = self.read_dir(d)
+        return files, ni.decode_keyframes(files)
+
+    @staticmethod
+    def read_dir(d):
+        out = {}
+        for n in os.listdir(d):
+            with open(os.path.join(d, n), "rb") as f:
+                out[n] = f.read()
+        return out
+
+    def test_tail_index_is_on_by_default_and_only_for_mobile(self):
+        t = self.hdd()
+        logs = []
+        imp_run.run(t, [self.job(seconds=6)], self.opts(), log=logs.append)
+        files, kf = self.mobile_index()
+        self.assertEqual([p for p, _ in kf[-3:]], [kf[-3][0], kf[-3][0] + 1, kf[-3][0] + 2])
+        self.assertGreaterEqual((kf[-2][1] - kf[0][1]) / 90000, 6.0)             # 公式の総時間 (後ろから 2 番目) が、動画の長さ以上
+        self.assertTrue(any("終端の目印" in x for x in logs))
+        dr_dir = os.path.join(self.root, imp_target.ROOT_DIR, "00", "00", "0001", "0001")
+        dr = self.read_dir(dr_dir)
+        dkf = ni.decode_keyframes(dr)
+        self.assertGreater(dkf[-1][0] - dkf[-2][0], 1)                           # DR は変えない
+        # DB の索引の大きさは、足した後の索引の合計
+        e = imp_db.BucketDb.load(t, MOD).entries()[0]
+        self.assertEqual(int(e.findtext("st_i_size2")), ni.index_size(files))
+
+    def test_tail_index_can_be_turned_off(self):
+        t = self.hdd()
+        imp_run.run(t, [self.job(seconds=6)], self.opts(tail_index=False), log=lambda s: None)
+        _, kf = self.mobile_index()
+        self.assertGreater(kf[-1][0] - kf[-2][0], 1)
+        self.assertLess((kf[-2][1] - kf[0][1]) / 90000, 6.0)
 
     def test_quotes_in_program_survive_two_runs(self):
         """" や & を含む番組情報を登録して、続けてもう 1 本登録できる (2 回目は、1 回目が書いた DB を読む)。"""

@@ -83,6 +83,7 @@ class Options:
     verbose: bool = False              # 詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)
     gpu: bool = False                  # NVIDIA GPU を使う (デコードとモバイル画質の変換)
     tail_pad: float = 0.0              # 変換のとき末尾に足す余白 (秒)。既定は足さない (映像を変えない)。公式アプリで最後まで再生したいときの手段: imp_media.TAIL_PAD (2.5 秒)
+    tail_index: bool = True            # モバイル画質の索引の末尾に終端の目印を足す (映像は変えない)。公式アプリの総時間が約 2 秒短くなるのを避ける (docs/62 §15.11)
     send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
 
@@ -259,7 +260,7 @@ def ts_part(ts, mux):
     return dict(size=n * 192, index=0, dur=int(n * 188 * 8 / mux))
 
 
-def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None, gpu=False, verbose=False):
+def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None, gpu=False, verbose=False, tail_index=True):
     """動画 (またはセット) 1 本を用意する。
 
     動画なら DR・モバイルに変換して、188 バイトの TS・索引・サムネイルを作る。セットなら zip から取り出す。
@@ -331,6 +332,11 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
             if thumbs is not None:
                 saver.add_thumbs(*thumbs)
         if send:
+            if tail_index:                                  # セットには足さない (足すのは、nasne に送るこのとき)
+                n_pkt = os.path.getsize(ts) // 188
+                files, added = ni.extend_tail(files, "mobile", n_pkt, n_pkt * 188 * 8 / mux)
+                log("  モバイル画質の索引の末尾に、終端の目印を 2 つ足す (公式アプリが総時間を約 2 秒短く数えるのを避ける。映像は変えない)" if added
+                    else "  モバイル画質の索引には、終端の目印を足さない (すでにあるか、足せない形)")
             if thumbs is not None and thumb_key:
                 m, frames, _n = thumbs
                 b = nt.encrypt_thumbs(frames, thumb_key)
@@ -513,7 +519,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             saver = imp_set.SetWriter(opts.save_dir, job.program.title) if (save and not job.is_set) else None
             saved = None
             try:
-                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver, opts.gpu, opts.verbose)
+                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver, opts.gpu, opts.verbose, opts.tail_index)
                 if saver is not None:
                     saved = saver.close(job.program, job.info)
                     saved_paths.append(saved)
@@ -656,6 +662,8 @@ def main(argv=None):
     ap.add_argument("--tail-pad", type=float, default=0.0, metavar="秒",
                     help=f"変換のとき末尾に足す余白の秒数 (最後の映像を止めた絵と無音。既定は 0 = 足さない。{imp_media.TAIL_PAD:g} を勧める)。"
                          "映像を変えるので、公式アプリで最後まで再生したいときだけ使う。セットから取り込むときは効かない")
+    ap.add_argument("--no-tail-index", action="store_true",
+                    help="モバイル画質の索引の末尾に終端の目印を足さない (既定は足す。足すと公式アプリが最後まで再生する。映像は変えない)")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
     ap.add_argument("--save-set", metavar="DIR", help="変換したセット (動画 1 本ごとの zip。暗号化しない) を DIR に保存する")
@@ -679,7 +687,8 @@ def main(argv=None):
     if (a.check or a.list_stations) and not (a.ssh or a.hdd):
         ap.error("--check と --list-stations には --ssh か --hdd が要ります")
     opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
-                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose, tail_pad=max(0.0, a.tail_pad))
+                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose, tail_pad=max(0.0, a.tail_pad),
+                   tail_index=not a.no_tail_index)
     logfile = imp_log.LogFile()
 
     def emit(s):
