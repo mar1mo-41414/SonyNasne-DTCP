@@ -6,10 +6,17 @@
 DB を書く前に失敗・中止したら、この実行で作ったフォルダは消す。DB を書いた後は、録画 1 件ずつの単位で完結している。
 仕組みは docs/62_arbitrary_video_recording_import.md。
 
+変換したものは、動画 1 本ごとの「セット」(zip。imp_set.py) として保存できる。セットは暗号化しない (暗号化は個体による) ので、
+あとで別の nasne にも、変換し直さずに送れる。動画の代わりにセットを渡すと、変換を飛ばして暗号化・送信から始める。
+  --save-set DIR            変換したセットを DIR に保存する (nasne にも送る)
+  --save-set DIR --set-only   変換してセットを保存するだけ (nasne には送らない。接続も要らない)
+
 使い方 (例):
   python imp_run.py --ssh 192.168.x.x --title "番組名" --desc "概要" --genre 3:f 動画.mp4
   python imp_run.py --hdd /mnt/nasne-data 動画.mp4 --dtcp-id 0123456789      # PC にマウントした内蔵 HDD
   python imp_run.py --ssh 192.168.x.x --check                                 # 接続と DB の確認だけ
+  python imp_run.py --save-set sets/ --set-only 動画.mp4                       # 変換してセット (zip) を保存するだけ
+  python imp_run.py --ssh 192.168.x.x sets/番組名.zip                          # 保存したセットを nasne に送る
 """
 import argparse
 import datetime
@@ -27,6 +34,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "dat-decrypt"))
 sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
 import imp_db                          # noqa: E402
 import imp_media                       # noqa: E402
+import imp_set                         # noqa: E402
 import imp_target                      # noqa: E402
 import dtcp_id_from_dlm                # noqa: E402
 import nasne_index as ni               # noqa: E402
@@ -45,9 +53,20 @@ Cancelled = imp_target.Cancelled
 
 @dataclass
 class Job:
-    path: str
+    path: str                          # 動画、または変換済みのセット (zip)
     program: imp_db.Program
     info: imp_media.SourceInfo = None
+    pack: object = None                # セット (zip) のとき、imp_set.read_set() の結果。動画なら None
+
+    @property
+    def is_set(self):
+        return self.pack is not None
+
+    @classmethod
+    def from_set(cls, path):
+        """セット (zip) から Job を作る。番組情報はセットの中身 (あとで変えてよい)。壊れていれば imp_set.SetError。"""
+        pack = imp_set.read_set(path)
+        return cls(path, pack.program, pack.info, pack)
 
 
 @dataclass
@@ -59,6 +78,8 @@ class Options:
     backup_dir: str = BACKUP_DIR
     restart: bool = True               # nasne は再起動して DB を反映する
     allow_busy: bool = False           # 録画中でも続ける (再起動で録画が切れる)
+    save_dir: str = None               # 変換したセット (zip) を保存するフォルダ。None なら保存しない
+    send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
 
 def parse_dtcp_id(text):
@@ -125,19 +146,32 @@ def fmt_dur(sec):
     return f"{h}時間{m:02d}分{s:02d}秒" if h else f"{m}分{s:02d}秒"
 
 
-STAGE_LABEL = {"dr": "DR 画質の変換", "mo": "モバイル画質の変換", "idx": "索引・サムネイル", "body": "本体の暗号化", "up": "転送・MD5 照合"}
+STAGE_LABEL = {"dr": "DR 画質の変換", "mo": "モバイル画質の変換", "idx": "索引・サムネイル", "ext": "セットの読み込み",
+               "body": "本体の暗号化", "save": "セットの保存", "up": "転送・MD5 照合"}
+STAGE_ORDER = ("dr", "mo", "idx", "ext", "body", "save", "up")
+# 段階の名前 → 所要時間をまとめる先 (DR 用とモバイル用に分けてあるのは、進み具合を実際の処理の順に並べるため)
+STAGE_GROUP = {"ext_dr": "ext", "ext_mo": "ext", "body_dr": "body", "body_mo": "body", "save_dr": "save", "save_mo": "save"}
+# 動画 1 本の段階ごとの重み (全体の進み具合の目安)。実際に処理する順に並べる。合計は 1
+WEIGHTS = {
+    "video": (("dr", 0.30), ("body_dr", 0.08), ("mo", 0.10), ("idx", 0.05), ("body_mo", 0.02), ("up", 0.45)),      # 変換して送る
+    "video+save": (("dr", 0.28), ("save_dr", 0.03), ("body_dr", 0.08), ("mo", 0.10), ("idx", 0.05),
+                   ("save_mo", 0.01), ("body_mo", 0.02), ("up", 0.43)),                                           # 変換して送り、セットも保存
+    "save-only": (("dr", 0.58), ("save_dr", 0.08), ("mo", 0.24), ("idx", 0.05), ("save_mo", 0.05)),               # 変換してセットを保存するだけ
+    "set": (("ext_dr", 0.12), ("body_dr", 0.16), ("ext_mo", 0.03), ("body_mo", 0.04), ("up", 0.65)),              # セットを送る (変換しない)
+}
 
 
 class Progress:
     """動画ごとの段階の重みで、全体の進み具合 (0〜1) を出す。段階ごとの所要時間も数える。"""
-    W = (("dr", 0.30), ("mo", 0.10), ("idx", 0.05), ("body", 0.10), ("up", 0.45))
+    W = WEIGHTS["video"]
 
     def __init__(self, cb, njobs):
         self.cb, self.n, self.job, self.base = cb, max(1, njobs), 0, 0.0
-        self.acc, self.cur, self.t = {}, None, time.time()
+        self.acc, self.cur, self.t, self.hi = {}, None, time.time(), 0.0
 
-    def start_job(self, i):
+    def start_job(self, i, kind="video"):
         self.job = i
+        self.W = WEIGHTS[kind]
 
     def breakdown(self):
         """{段階: 秒}。直前の段階の分も数え終える。"""
@@ -145,7 +179,11 @@ class Progress:
         if self.cur is not None:
             self.acc[self.cur] = self.acc.get(self.cur, 0.0) + (now - self.t)
             self.t, self.cur = now, None
-        return dict(self.acc)
+        out = {}
+        for k, v in self.acc.items():
+            g = STAGE_GROUP.get(k, k)
+            out[g] = out.get(g, 0.0) + v
+        return out
 
     def stage(self, name, frac, text):
         now = time.time()
@@ -156,73 +194,132 @@ class Progress:
         for k, w in self.W:
             if k == name:
                 total = (self.job + off + w * min(1.0, max(0.0, frac))) / self.n
+                self.hi = max(self.hi, total)                    # 段階が行き来しても、進み具合は戻さない
                 if self.cb:
-                    self.cb(min(0.99, total), text)
+                    self.cb(min(0.99, self.hi), text)
                 return
             off += w
 
 
 # --------------------------------------------------------------------------- 1 本分の準備
 
-def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel):
-    """動画 1 本を変換して、work/stage/00/<group>/ の下に、送るファイルを全部作る。
+def stage_body(ts, q, label, mux, pre, rec_disk, dtcp, stage, files, P, key, log, cancel):
+    """188 バイトの TS を暗号化して、本体 (000.dat …)・999・索引を stage/<pre>/<q>/ の下に作る (docs/58・62)。
 
-    戻り値: (相対パスの一覧 ("00/GG/…"。空フォルダは末尾が /), cont_inf の XML 要素, 画質ごとの大きさ・長さ)
+    戻り値: (相対パスの一覧, {"size": 本体のバイト数, "index": st_i_size に入れる値, "dur": 秒})。
+    進み具合は段階 key (body_dr / body_mo) に出す。
+    """
+    log(f"  {label}の本体を暗号化")
+    r = imp_media.write_body(ts, f"{rec_disk}/{q}/0000", mux, dtcp, os.path.join(stage, pre, q, "0000"),
+                             progress=lambda f: P.stage(key, f, "本体を暗号化中"), cancel=cancel)
+    part = dict(size=r["size"], index=ni.index_size(files), dur=int(r["packets"] * 188 * 8 / mux))
+    imp_media.make_999(r, os.path.join(stage, pre, q, "0000", "999"))
+    rels = [f"{pre}/{q}/0000/{fl['name']}" for fl in r["files"]] + [f"{pre}/{q}/0000/999"]
+    if len(r["files"]) > 1:
+        log(f"  {label}の本体は {len(r['files'])} ファイルに分かれます ({r['size'] / 2**30:.2f} GiB)")
+    rels += imp_media.write_files(stage, f"{pre}/{q}/0001", files)
+    rels.append(f"{pre}/{q}/0002/")
+    return rels, part
+
+
+def ts_part(ts, mux):
+    """送らないとき用に、stage_body と同じ形で本体の大きさ・長さだけ返す (index は使わない)。"""
+    n = os.path.getsize(ts) // 188
+    return dict(size=n * 192, index=0, dur=int(n * 188 * 8 / mux))
+
+
+def prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None):
+    """動画 (またはセット) 1 本を用意する。
+
+    動画なら DR・モバイルに変換して、188 バイトの TS・索引・サムネイルを作る。セットなら zip から取り出す。
+    saver (imp_set.SetWriter) があれば、その変換結果をセットに足す (暗号化の前の、個体に依らない形)。
+    group があれば (nasne に送る)、暗号化して work/stage/00/<group>/ の下に、送るファイルを全部作る。
+
+    戻り値: (相対パスの一覧 ("00/GG/…"。空フォルダは末尾が /), cont_inf の XML 要素, 画質ごとの大きさ・長さ)。
+    group が None (送らない) のときは、前の 2 つが None。
     """
     info, prog = job.info, job.program
+    send = group is not None
     stage = os.path.join(work, "stage")
-    pre = f"{imp_db.BUCKET}/{group}"
-    os.makedirs(os.path.join(stage, pre), exist_ok=True)
     tmp = os.path.join(work, "tmp")
     os.makedirs(tmp, exist_ok=True)
+    pre = f"{imp_db.BUCKET}/{group}" if send else None
+    rec_disk = None
+    if send:
+        os.makedirs(os.path.join(stage, pre), exist_ok=True)
+        rec_disk = f"{target.disk_prefix}/{imp_target.ROOT_DIR}/{pre}"
     rels, parts = [], {}
-    plan = imp_media.dr_plan(info.duration)
-    rec_disk = f"{target.disk_prefix}/{imp_target.ROOT_DIR}/{pre}"
+    src = imp_set.open_set(job.path) if job.is_set else None
+    try:
+        # --- DR 画質
+        ts = os.path.join(tmp, "dr.ts")
+        if src is not None:
+            mux = src.info.dr["mux"]
+            log(f"  セットから DR 画質を取り出す ({mux / 1e6:.1f} Mbps)")
+            src.extract_ts("dr", ts, progress=lambda f: P.stage("ext_dr", f, "セットを読み込み中"), cancel=cancel)
+            files = src.index_files("dr")
+        else:
+            plan = imp_media.dr_plan(info.duration)
+            mux = plan["mux"]
+            log(f"  DR 画質に変換 ({mux / 1e6:.1f} Mbps)")
+            imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station)
+            files, _ = ni.make_index(ts, "dr")
+        if saver is not None:
+            log("  DR 画質をセットに保存")
+            saver.add_quality("dr", ts, mux, files, progress=lambda f: P.stage("save_dr", f, "セットを保存中"), cancel=cancel)
+        if send:
+            r, parts["dr"] = stage_body(ts, Q_DR, "DR 画質", mux, pre, rec_disk, dtcp, stage, files, P, "body_dr", log, cancel)
+            rels += r
+        else:
+            parts["dr"] = ts_part(ts, mux)
+        os.remove(ts)
 
-    # --- DR 画質
-    log(f"  DR 画質に変換 ({plan['mux'] / 1e6:.1f} Mbps)")
-    ts = os.path.join(tmp, "dr.ts")
-    imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station)
-    files, _ = ni.make_index(ts, "dr")
-    log("  DR 画質の本体を暗号化")
-    r = imp_media.write_body(ts, f"{rec_disk}/{Q_DR}/0000", plan["mux"], dtcp, os.path.join(stage, pre, Q_DR, "0000"),
-                             progress=lambda f: P.stage("body", f * 0.8, "本体を暗号化中"), cancel=cancel)
-    os.remove(ts)
-    parts["dr"] = dict(size=r["size"], index=ni.index_size(files), dur=int(r["packets"] * 188 * 8 / plan["mux"]))
-    imp_media.make_999(r, os.path.join(stage, pre, Q_DR, "0000", "999"))
-    rels += [f"{pre}/{Q_DR}/0000/{fl['name']}" for fl in r["files"]] + [f"{pre}/{Q_DR}/0000/999"]
-    if len(r["files"]) > 1:
-        log(f"  DR 画質の本体は {len(r['files'])} ファイルに分かれます ({r['size'] / 2**30:.2f} GiB)")
-    rels += imp_media.write_files(stage, f"{pre}/{Q_DR}/0001", files)
-    rels.append(f"{pre}/{Q_DR}/0002/")
-
-    # --- モバイル画質 (サムネイルもこの TS から作る)
-    log("  モバイル画質に変換")
-    ts = os.path.join(tmp, "mobile.ts")
-    imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station)
-    P.stage("idx", 0.0, "索引・サムネイルを作成中")
-    kf = ni.keyframes(ts)
-    files, _ = ni.make_index(ts, "mobile")
-    thumb_size = 0
-    if thumb_key:
-        log("  サムネイルを作成")
-        m, b, _n = nt.make_thumbs(ts, kf, thumb_key)
-        rels += imp_media.write_files(stage, f"{pre}/0000/0001", {"002.dat": m})
-        rels += imp_media.write_files(stage, f"{pre}/0000/0003", {"004.dat": b})
-        thumb_size = len(m) + len(b)
-    else:
-        log("  サムネイルの鍵が無いので、サムネイル無しで登録します (再生には影響しません)")
-    P.stage("idx", 1.0, "索引を作成しました")
-    log("  モバイル画質の本体を暗号化")
-    r = imp_media.write_body(ts, f"{rec_disk}/{Q_MOBILE}/0000", imp_media.MUX_MOBILE, dtcp,
-                             os.path.join(stage, pre, Q_MOBILE, "0000"),
-                             progress=lambda f: P.stage("body", 0.8 + f * 0.2, "本体を暗号化中"), cancel=cancel)
-    os.remove(ts)
-    parts["mo"] = dict(size=r["size"], index=ni.index_size(files), dur=int(r["packets"] * 188 * 8 / imp_media.MUX_MOBILE))
-    imp_media.make_999(r, os.path.join(stage, pre, Q_MOBILE, "0000", "999"))
-    rels += [f"{pre}/{Q_MOBILE}/0000/{fl['name']}" for fl in r["files"]] + [f"{pre}/{Q_MOBILE}/0000/999"]
-    rels += imp_media.write_files(stage, f"{pre}/{Q_MOBILE}/0001", files)
-    rels.append(f"{pre}/{Q_MOBILE}/0002/")
+        # --- モバイル画質 (サムネイルもこの TS から作る)
+        ts = os.path.join(tmp, "mobile.ts")
+        thumbs, thumb_size = None, 0
+        if src is not None:
+            mux = src.info.mobile["mux"]
+            log("  セットからモバイル画質を取り出す")
+            src.extract_ts("mobile", ts, progress=lambda f: P.stage("ext_mo", f, "セットを読み込み中"), cancel=cancel)
+            files = src.index_files("mobile")
+            thumbs = src.thumbs()
+        else:
+            mux = imp_media.MUX_MOBILE
+            log("  モバイル画質に変換")
+            imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station)
+            P.stage("idx", 0.0, "索引・サムネイルを作成中")
+            kf = ni.keyframes(ts)
+            files, _ = ni.make_index(ts, "mobile")
+            if saver is not None or (send and thumb_key):                # セットには、鍵が無くても付ける (鍵は取り込み時に使う)
+                log("  サムネイルを作成")
+                thumbs = nt.thumb_frames(ts, kf)
+            P.stage("idx", 1.0, "索引を作成しました")
+        if saver is not None:
+            log("  モバイル画質をセットに保存")
+            saver.add_quality("mobile", ts, mux, files, progress=lambda f: P.stage("save_mo", f, "セットを保存中"), cancel=cancel)
+            if thumbs is not None:
+                saver.add_thumbs(*thumbs)
+        if send:
+            if thumbs is not None and thumb_key:
+                m, frames, _n = thumbs
+                b = nt.encrypt_thumbs(frames, thumb_key)
+                rels += imp_media.write_files(stage, f"{pre}/0000/0001", {"002.dat": m})
+                rels += imp_media.write_files(stage, f"{pre}/0000/0003", {"004.dat": b})
+                thumb_size = len(m) + len(b)
+            elif not thumb_key:
+                log("  サムネイルの鍵が無いので、サムネイル無しで登録します (再生には影響しません)")
+            else:
+                log("  セットにサムネイルが無いので、サムネイル無しで登録します (再生には影響しません)")
+            r, parts["mo"] = stage_body(ts, Q_MOBILE, "モバイル画質", mux, pre, rec_disk, dtcp, stage, files, P, "body_mo", log, cancel)
+            rels += r
+        else:
+            parts["mo"] = ts_part(ts, mux)
+        os.remove(ts)
+    finally:
+        if src is not None:
+            src.close()
+    if not send:
+        return None, None, parts
 
     # --- DB のエントリ (cont_id・番組 ID は、登録済みの録画と重ならないように決める)
     start = prog.start or info.mtime
@@ -250,10 +347,35 @@ def local_md5s(stage, rels, cancel):
 
 # --------------------------------------------------------------------------- 本体
 
+def work_need(job):
+    """作業フォルダに要る領域の見積もり (バイト)。"""
+    if job.is_set:
+        return int(job.pack.ts_size("dr") * 2.1) + (1 << 28)          # 取り出した TS + 暗号化した本体
+    return imp_media.estimate(job.info.duration)
+
+
+def target_need(job):
+    """nasne の HDD に置く大きさの見積もり (バイト)。"""
+    if job.is_set:
+        return job.pack.body_size()
+    d = job.info.duration
+    return (imp_media.dr_plan(d)["mux"] / 8 * d * 192 / 188 + imp_media.MUX_MOBILE / 8 * d * 192 / 188)
+
+
 def run(target, jobs, opts, log=print, progress=None, cancel=None):
-    """動画を録画として登録する。戻り値: 登録した録画の [{rec_path, cont_id, api_id, title, ...}]"""
+    """動画 (または変換済みのセット) を録画として登録する。
+
+    opts.save_dir があれば、変換したセット (zip) もそこに保存する。opts.send が False なら nasne には送らず、
+    セットを保存するだけにする (target は None でよい。動画ではなくセットが渡されたものは、変換済みなので飛ばす)。
+    戻り値: 処理した動画ごとの [{rec_path, cont_id, api_id, title, set_path, ...}]。送らないときの rec_path・cont_id・api_id は None。
+    """
+    send, save = opts.send, bool(opts.save_dir)
     if not jobs:
         raise RunError("登録する動画がありません")
+    if not send and not save:
+        raise RunError("nasne に送らないときは、セットの保存先を指定してください")
+    if send and target is None:
+        raise RunError("登録先がありません")
     t_start = time.time()
     log_out = log
 
@@ -262,61 +384,104 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
 
     P = Progress(progress, len(jobs))
     log(f"開始: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
-    log(f"対象: {target.describe()}")
-    target.check()
-    mod = load_mod(opts)
-    dtcp = read_dtcp_id(target, opts)
-    thumb_key = None
-    try:
-        thumb_key = nt.find_key(opts.thumb_key_file)
-    except nt.KeyNotFound:
-        pass
-    db = imp_db.BucketDb.load(target, mod)
-    log(f"録画 DB を読み込みました (世代 {max(db.gens)}、{len(db.entries())} 件)")
-    busy = [ci.findtext("rec_path") for ci in db.entries() if (ci.findtext("rec_stat") or "Idle") != "Idle"]
-    if busy and not opts.allow_busy and target.kind == "ssh" and opts.restart:
-        raise RunError("録画中の番組があります。本体の再起動で録画が切れるので、終わってからやり直してください")
-    count0 = target.api_count()
+    mod = dtcp = db = thumb_key = None
+    count0 = None
+    if send:
+        log(f"対象: {target.describe()}")
+        target.check()
+        mod = load_mod(opts)
+        dtcp = read_dtcp_id(target, opts)
+        try:
+            thumb_key = nt.find_key(opts.thumb_key_file)
+        except nt.KeyNotFound:
+            pass
+        db = imp_db.BucketDb.load(target, mod)
+        log(f"録画 DB を読み込みました (世代 {max(db.gens)}、{len(db.entries())} 件)")
+        busy = [ci.findtext("rec_path") for ci in db.entries() if (ci.findtext("rec_stat") or "Idle") != "Idle"]
+        if busy and not opts.allow_busy and target.kind == "ssh" and opts.restart:
+            raise RunError("録画中の番組があります。本体の再起動で録画が切れるので、終わってからやり直してください")
+        count0 = target.api_count()
+    else:
+        log("対象: なし (変換してセットを保存するだけ。nasne には送りません)")
+        done_sets = [j for j in jobs if j.is_set]
+        for j in done_sets:
+            log(f"変換済みのセットなので保存の対象外にします: {os.path.basename(j.path)}")
+        jobs = [j for j in jobs if not j.is_set]
+        if not jobs:
+            raise RunError("保存する動画がありません (zip のセットは変換済みです)")
+        P = Progress(progress, len(jobs))
 
     # 動画と番組情報の検査
     for j in jobs:
         j.program = imp_db.validate(j.program)
         if j.info is None:
             j.info = imp_media.probe(j.path)
-        imp_media.dr_plan(j.info.duration)                      # 長すぎる動画はここで断る
-    db.check_fit([j.program for j in jobs])                     # DB の容量に収まるか (変換を始める前に)
+        if not j.is_set:
+            imp_media.dr_plan(j.info.duration)                  # 長すぎる動画はここで断る
+    if send:
+        db.check_fit([j.program for j in jobs])                 # DB の容量に収まるか (変換を始める前に)
     work_base = opts.work_dir or tempfile.gettempdir()
     os.makedirs(work_base, exist_ok=True)
-    need = max(imp_media.estimate(j.info.duration) for j in jobs)
+    need = max(work_need(j) for j in jobs)
     if shutil.disk_usage(work_base).free < need:
         raise RunError(f"作業フォルダの空きが足りません (約 {need / 2**30:.1f} GiB 必要): {work_base}")
-    tfree = target.free_bytes()
-    tneed = sum(imp_media.dr_plan(j.info.duration)["mux"] / 8 * j.info.duration * 192 / 188
-                + imp_media.MUX_MOBILE / 8 * j.info.duration * 192 / 188 for j in jobs)
-    if tfree < tneed * 1.02 + (1 << 28):
-        raise RunError(f"nasne の HDD の空きが足りません (空き {tfree / 2**30:.1f} GiB、必要 約 {tneed / 2**30:.1f} GiB)")
+    if send:
+        tfree = target.free_bytes()
+        tneed = sum(target_need(j) for j in jobs)
+        if tfree < tneed * 1.02 + (1 << 28):
+            raise RunError(f"nasne の HDD の空きが足りません (空き {tfree / 2**30:.1f} GiB、必要 約 {tneed / 2**30:.1f} GiB)")
+    if save:
+        try:
+            os.makedirs(opts.save_dir, exist_ok=True)
+        except OSError as e:
+            raise RunError(f"セットの保存先を作れません: {opts.save_dir} ({e.strerror or e})")
+        sneed = sum(imp_set.estimate(j.info.duration, imp_media.dr_plan(j.info.duration)["mux"]) for j in jobs if not j.is_set)
+        if shutil.disk_usage(opts.save_dir).free < sneed:
+            raise RunError(f"セットの保存先の空きが足りません (約 {sneed / 2**30:.1f} GiB 必要): {opts.save_dir}")
 
     # DB の控え
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    bdir = os.path.join(opts.backup_dir, stamp, imp_db.BUCKET)
-    os.makedirs(bdir, exist_ok=True)
-    for n in imp_db.FACE_GEN + imp_db.FACE_DB:
-        with open(os.path.join(bdir, n), "wb") as f:
-            f.write(target.read(f"{imp_db.BUCKET}/{n}"))
-    log(f"DB の控えを保存しました: {os.path.dirname(bdir)}")
+    bdir = None
+    if send:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bdir = os.path.join(opts.backup_dir, stamp, imp_db.BUCKET)
+        os.makedirs(bdir, exist_ok=True)
+        for n in imp_db.FACE_GEN + imp_db.FACE_DB:
+            with open(os.path.join(bdir, n), "wb") as f:
+                f.write(target.read(f"{imp_db.BUCKET}/{n}"))
+        log(f"DB の控えを保存しました: {os.path.dirname(bdir)}")
 
     work = tempfile.mkdtemp(prefix="nasne-import-", dir=work_base)
     stage = os.path.join(work, "stage")
-    created, added, results, committed = [], [], [], False
+    created, added, results, committed, saved_paths = [], [], [], False, []
     try:
         for i, job in enumerate(jobs):
-            P.start_job(i)
+            P.start_job(i, "set" if job.is_set else ("video+save" if save and send else "save-only" if not send else "video"))
             log(f"[{i + 1}/{len(jobs)}] {os.path.basename(job.path)} → 「{job.program.title}」")
             if not job.program.start:
                 job.program.start = job.info.mtime
-            taken = list(target.listdir(imp_db.BUCKET)) + [c.split("/")[1] for c in created]
-            group = db.next_group(taken)
-            rels, entry, parts = prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel)
+            group = None
+            if send:
+                taken = list(target.listdir(imp_db.BUCKET)) + [c.split("/")[1] for c in created]
+                group = db.next_group(taken)
+            saver = imp_set.SetWriter(opts.save_dir, job.program.title) if (save and not job.is_set) else None
+            saved = None
+            try:
+                rels, entry, parts = prepare(job, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver)
+                if saver is not None:
+                    saved = saver.close(job.program, job.info)
+                    saved_paths.append(saved)
+                    log(f"  セットを保存しました: {saved} ({os.path.getsize(saved) / 2**20:.0f} MiB)")
+            except BaseException as e:
+                if saver is not None:
+                    saver.abort()                               # 書きかけの zip は残さない
+                if isinstance(e, imp_set.SetError):
+                    raise RunError(str(e)) from e
+                raise
+            res = dict(rec_path=None, cont_id=None, api_id=None, title=job.program.title, set_path=saved,
+                       duration=parts["dr"]["dur"], dr_size=parts["dr"]["size"], mobile_size=parts["mo"]["size"])
+            if not send:
+                results.append(res)
+                continue
             total = sum(os.path.getsize(os.path.join(stage, r)) for r in rels if not r.endswith("/"))
             dest, verb = ("HDD", "書き込み") if target.kind == "local" else ("nasne", "転送")
             log(f"  {dest} へ{verb} ({total / 2**20:.0f} MiB)")
@@ -333,39 +498,39 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             db.add(entry)
             added.append((f"{imp_db.BUCKET}/{group}", entry))
             cid = entry.findtext("cont_id")
-            results.append(dict(rec_path=f"{imp_db.BUCKET}/{group}", cont_id=cid, title=job.program.title,
-                                api_id=f"{int(cid[:8], 16)}{int(cid[8:], 16):010d}",
-                                duration=parts["dr"]["dur"], dr_size=parts["dr"]["size"], mobile_size=parts["mo"]["size"]))
+            res.update(rec_path=f"{imp_db.BUCKET}/{group}", cont_id=cid, api_id=f"{int(cid[:8], 16)}{int(cid[8:], 16):010d}")
+            results.append(res)
             log(f"  録画 {imp_db.BUCKET}/{group} を送りました")
 
-        # DB が変わっていないか (再生で FW が書き換えることがある)
-        gens = imp_db.BucketDb.read_gens(target)
-        if gens != db.raw_gens:
-            log("変換中に DB が更新されていました。読み直して反映します")
-            db = imp_db.BucketDb.load(target, mod)
-            used = db.used_paths()
-            ids = {c.findtext("cont_id") for c in db.entries()}
-            for p, e in added:
-                if p in used or e.findtext("cont_id") in ids:
-                    raise RunError(f"変換中に同じ番号の録画が作られました ({p})。もう一度実行してください")
-                db.add(e)
-        face, dbb, genb = db.serialize()
-        log("録画 DB を書き込みます")
-        if cancel is not None and cancel():
-            raise Cancelled("中止しました")
-        target.write(f"{imp_db.BUCKET}/{imp_db.FACE_DB[face]}", dbb)
-        target.write(f"{imp_db.BUCKET}/{imp_db.FACE_GEN[face]}", genb)
-        committed = True
+        if send:
+            # DB が変わっていないか (再生で FW が書き換えることがある)
+            gens = imp_db.BucketDb.read_gens(target)
+            if gens != db.raw_gens:
+                log("変換中に DB が更新されていました。読み直して反映します")
+                db = imp_db.BucketDb.load(target, mod)
+                used = db.used_paths()
+                ids = {c.findtext("cont_id") for c in db.entries()}
+                for p, e in added:
+                    if p in used or e.findtext("cont_id") in ids:
+                        raise RunError(f"変換中に同じ番号の録画が作られました ({p})。もう一度実行してください")
+                    db.add(e)
+            face, dbb, genb = db.serialize()
+            log("録画 DB を書き込みます")
+            if cancel is not None and cancel():
+                raise Cancelled("中止しました")
+            target.write(f"{imp_db.BUCKET}/{imp_db.FACE_DB[face]}", dbb)
+            target.write(f"{imp_db.BUCKET}/{imp_db.FACE_GEN[face]}", genb)
+            committed = True
 
-        # 読み戻して確かめる
-        chk = imp_db.BucketDb.load(target, mod)
-        have = chk.used_paths()
-        for p, _ in added:
-            if p not in have:
-                raise RunError(f"DB を書いたのに {p} が読み戻せません。控え ({os.path.dirname(bdir)}) から戻してください")
-        log(f"DB を確認しました (世代 {max(chk.gens)}、{len(chk.entries())} 件)")
+            # 読み戻して確かめる
+            chk = imp_db.BucketDb.load(target, mod)
+            have = chk.used_paths()
+            for p, _ in added:
+                if p not in have:
+                    raise RunError(f"DB を書いたのに {p} が読み戻せません。控え ({os.path.dirname(bdir)}) から戻してください")
+            log(f"DB を確認しました (世代 {max(chk.gens)}、{len(chk.entries())} 件)")
     except BaseException:
-        if not committed:
+        if send and not committed:
             for p in created:
                 try:
                     target.remove_group(p)
@@ -373,19 +538,24 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
                     pass
             if created:
                 log("途中まで送ったファイルを削除しました")
+        if saved_paths:
+            log("保存済みのセットは残してあります: " + "、".join(saved_paths))
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    target.finish(opts.restart, log)
+    if send:
+        target.finish(opts.restart, log)
     elapsed = time.time() - t_start
     bd = P.breakdown()
     other = max(0.0, elapsed - sum(bd.values()))
-    log(f"終了: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}　所要時間 {fmt_dur(elapsed)} (動画 {len(results)} 本、動画の長さの合計 {fmt_dur(sum(j.info.duration for j in jobs))})")
-    log("内訳: " + "、".join(f"{STAGE_LABEL[k]} {fmt_dur(bd[k])}" for k, _ in P.W if k in bd) + f"、その他 (接続・DB・再起動など) {fmt_dur(other)}")
+    what = f"動画 {len(results)} 本" if send else f"セット {len(results)} 本を保存"
+    log(f"終了: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}　所要時間 {fmt_dur(elapsed)} ({what}、動画の長さの合計 {fmt_dur(sum(j.info.duration for j in jobs))})")
+    log("内訳: " + "、".join(f"{STAGE_LABEL[k]} {fmt_dur(bd[k])}" for k in STAGE_ORDER if k in bd)
+        + f"、その他 ({'接続・DB・再起動など' if send else 'ファイルの後始末など'}) {fmt_dur(other)}")
     for r in results:
         r["elapsed"] = elapsed
-    if count0 is not None and opts.restart and target.kind == "ssh":
+    if send and count0 is not None and opts.restart and target.kind == "ssh":
         n = target.api_count()
         if n == count0 + len(results):
             log(f"本体の録画件数: {count0} → {n} 件")
@@ -417,7 +587,7 @@ def pick_station(stations, ch_no):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="動画を nasne の録画として登録する", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
-    g = ap.add_mutually_exclusive_group(required=True)
+    g = ap.add_mutually_exclusive_group()
     g.add_argument("--ssh", metavar="HOST", help="sshd を入れた nasne のアドレス")
     g.add_argument("--hdd", metavar="DIR", help="PC にマウントした内蔵 HDD のデータ区画 (直下に 00000015/ がある場所)")
     ap.add_argument("--user", default="root")
@@ -429,6 +599,9 @@ def main(argv=None):
     ap.add_argument("--thumb-key-file", help="サムネイルの鍵 (16 進のファイル、または thumbnail.dart)")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
+    ap.add_argument("--save-set", metavar="DIR", help="変換したセット (動画 1 本ごとの zip。暗号化しない) を DIR に保存する")
+    ap.add_argument("--set-only", action="store_true",
+                    help="nasne に送らず、変換してセットを保存するだけにする (--save-set が要る。--ssh / --hdd は放送局の一覧を読むときだけ)")
     ap.add_argument("--check", action="store_true", help="接続・DB・ID の確認だけして終わる")
     ap.add_argument("--title", help="番組名 (動画が 1 本のとき)。省略するとファイル名")
     ap.add_argument("--desc", default="", help="番組概要")
@@ -438,13 +611,22 @@ def main(argv=None):
     ap.add_argument("--station", type=int, metavar="CH", help="放送局のチャンネル番号 (本体のチャンネル一覧にあるもの。例: 21)。--list-stations で一覧")
     ap.add_argument("--list-stations", action="store_true", help="選べる放送局を表示して終わる")
     ap.add_argument("--start", help="放送日時 (日本時間。例: 2026-12-29 20:00)。省略するとファイルの更新日時")
-    ap.add_argument("videos", nargs="*")
+    ap.add_argument("videos", nargs="*", help="動画、または保存したセット (.zip)")
     a = ap.parse_args(argv)
-    opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart)
+    if a.set_only and not a.save_set:
+        ap.error("--set-only には --save-set DIR が要ります")
+    if not a.set_only and not (a.ssh or a.hdd):
+        ap.error("--ssh か --hdd を指定してください (変換してセットを保存するだけなら --save-set DIR --set-only)")
+    if (a.check or a.list_stations) and not (a.ssh or a.hdd):
+        ap.error("--check と --list-stations には --ssh か --hdd が要ります")
+    opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
+                   save_dir=a.save_set, send=not a.set_only)
     try:
         if a.dtcp_id:
             opts.dtcp_id = parse_dtcp_id(a.dtcp_id)
-        target = (imp_target.SshTarget(a.ssh, a.user, a.key, a.port) if a.ssh else imp_target.LocalTarget(a.hdd, a.sys1))
+        target = None
+        if a.ssh or a.hdd:
+            target = (imp_target.SshTarget(a.ssh, a.user, a.key, a.port) if a.ssh else imp_target.LocalTarget(a.hdd, a.sys1))
         if a.check:
             r = preflight(target, opts)
             print(f"録画 {len(r['listing'])} 件、空き {r['free'] / 2**30:.1f} GiB、サムネイルの鍵 {'あり' if r['thumb'] else 'なし'}、"
@@ -458,6 +640,8 @@ def main(argv=None):
             return 0
         if not a.videos:
             ap.error("動画を指定してください")
+        if a.station is not None and target is None:
+            raise RunError("--station には、放送局の一覧を読む --ssh か --hdd が要ります")
         station = pick_station(preflight(target, opts)["stations"], a.station) if a.station is not None else None
         channel = a.channel or (station.name if station and station.name else "PC取り込み")
         start = 0
@@ -465,6 +649,9 @@ def main(argv=None):
             start = imp_db.parse_start(a.start)
         jobs = []
         for v in a.videos:
+            if imp_set.is_set_path(v):
+                jobs.append(Job.from_set(v))                       # 変換済み。番組情報はセットの中身を使う
+                continue
             info = imp_media.probe(v)
             title = a.title if (a.title and len(a.videos) == 1) else (info.title or os.path.splitext(os.path.basename(v))[0])
             det = [tuple(d.split("=", 1)) if "=" in d else ("番組内容", d) for d in a.detail]
@@ -474,9 +661,12 @@ def main(argv=None):
                   progress=lambda f, t: print(f"\r  {f * 100:5.1f}%  {t}      ", end="", file=sys.stderr, flush=True))
         print(file=sys.stderr)
         for r in res:
-            print(f"登録: {r['rec_path']}  「{r['title']}」  {r['duration'] // 60}分{r['duration'] % 60}秒  (API id {r['api_id']})")
+            if r["rec_path"]:
+                print(f"登録: {r['rec_path']}  「{r['title']}」  {r['duration'] // 60}分{r['duration'] % 60}秒  (API id {r['api_id']})")
+            if r.get("set_path"):
+                print(f"セット: {r['set_path']}  「{r['title']}」")
         return 0
-    except (RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, ValueError) as e:
+    except (RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, imp_set.SetError, ValueError) as e:
         print(f"\nエラー: {e}", file=sys.stderr)
         return 1
     except Cancelled as e:

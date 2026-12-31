@@ -88,9 +88,13 @@ def iframes(ts_path, want=None):
         p.wait()
 
 
-def make_thumbs(ts_path, kf, key):
-    """kf: nasne_index.keyframes() の結果 [(パケット番号, PTS)]、key: 16 バイト。戻り値: (002.dat, 004.dat, 個数)"""
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+def thumb_frames(ts_path, kf):
+    """暗号化する前のサムネイル。戻り値: (002.dat, [フレーム (FRAME バイト、[U, Y右, V, Y左] の並び)], 個数)
+
+    002.dat は鍵に依らない (そのまま書ける)。フレームは ``encrypt_thumbs`` で 004.dat にする。
+    変換済みのセット (imp_set.py) は、鍵と個体に依らないこの形で持つ。
+    kf: nasne_index.keyframes() の結果 [(パケット番号, PTS)]
+    """
     pts0 = kf[0][1]
     n = int((kf[-1][1] - pts0) // STEP) + 1
     sel = [next(i for i, (_, p) in enumerate(kf) if p - pts0 >= k * STEP) for k in range(n)]
@@ -103,11 +107,28 @@ def make_thumbs(ts_path, kf, key):
     if count != len(kf):
         raise RuntimeError(f"I フレーム数 {count} とキーフレーム数 {len(kf)} が合わない")
     m = struct.pack(">I", n)
-    body = bytearray()
-    for k, i in enumerate(sel):
+    frames = []
+    for i in sel:
         m += struct.pack(">I", 0x03000000 | ((kf[i][1] >> 9) & 0xFFFFFF))
         f = bytearray(got[i])
         f[1::4], f[3::4] = f[3::4], f[1::4]                      # 標準の UYVY → [U, Y右, V, Y左]
+        frames.append(bytes(f))
+    return m, frames, n
+
+
+def encrypt_thumbs(frames, key):
+    """thumb_frames のフレーム (反復可) を 16 バイトの鍵で暗号化して、004.dat にする。"""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    body = bytearray()
+    for k, f in enumerate(frames):
+        if len(f) != FRAME:
+            raise ValueError(f"サムネイルのフレームの大きさが違います ({len(f)} バイト)")
         enc = Cipher(algorithms.AES(key), modes.CBC(bytes(16))).encryptor()
         body += struct.pack(">II", k, FRAME) + bytes(24) + enc.update(bytes(f)) + enc.finalize()
-    return m, bytes(body), n
+    return bytes(body)
+
+
+def make_thumbs(ts_path, kf, key):
+    """kf: nasne_index.keyframes() の結果 [(パケット番号, PTS)]、key: 16 バイト。戻り値: (002.dat, 004.dat, 個数)"""
+    m, frames, n = thumb_frames(ts_path, kf)
+    return m, encrypt_thumbs(frames, key), n

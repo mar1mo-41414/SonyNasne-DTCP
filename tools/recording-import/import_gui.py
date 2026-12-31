@@ -7,6 +7,10 @@
   4. 「登録を開始」: 変換 (DR 画質とモバイル画質) → 暗号化 → 送信 → 録画 DB に登録
 登録した録画は、公式アプリ・HBe の録画一覧に並び、再生できる。仕組みは docs/62、処理の本体は imp_run.py。
 
+「セット保存」をオンにすると、変換したものを動画 1 本ごとの zip (セット。imp_set.py) にも残す。個体に依らないので暗号化はしない。
+「変換だけして保存」なら nasne に送らない (登録先の指定も要らない)。保存したセットは、動画と同じ「追加」で読み込めて、
+変換を飛ばしてそのまま nasne に送れる。
+
 nasne は DB の反映のために再起動する (約 30 秒。録画・ダビング中は避ける)。内蔵 HDD を PC に挿した場合は再起動不要で、
 HDD を本体に戻せば反映される。登録の前に DB の控え (data/backup/) を取る。機器 ID は保存せず、ログにも出さない。
 """
@@ -27,6 +31,7 @@ sys.path.insert(0, HERE)
 import imp_db       # noqa: E402
 import imp_media    # noqa: E402
 import imp_run      # noqa: E402
+import imp_set      # noqa: E402
 import imp_target   # noqa: E402
 import nasne_thumb  # noqa: E402
 
@@ -35,8 +40,9 @@ GENRE_NONE = "(なし)"
 STATION_NONE = "指定しない (031 として登録)"
 GENRE_ITEMS = [GENRE_NONE] + [f"{v}" for k, v in imp_db.GENRES.items()]
 GENRE_BY_LABEL = {v: k for k, v in imp_db.GENRES.items()}
-KNOWN_ERRORS = (imp_run.RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, ValueError)
-VIDEO_TYPES = [("動画", "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.m2ts *.mts *.flv *.wmv *.mpg *.mpeg *.m4v"), ("すべてのファイル", "*.*")]
+KNOWN_ERRORS = (imp_run.RunError, imp_db.DbError, imp_media.MediaError, imp_target.TargetError, imp_set.SetError, ValueError)
+VIDEO_EXTS = "*.mp4 *.mkv *.avi *.mov *.webm *.ts *.m2ts *.mts *.flv *.wmv *.mpg *.mpeg *.m4v"
+VIDEO_TYPES = [("動画・セット (zip)", VIDEO_EXTS + " *.zip"), ("動画", VIDEO_EXTS), ("変換済みのセット (zip)", "*.zip"), ("すべてのファイル", "*.*")]
 
 
 # --------------------------------------------------------------------------- 設定
@@ -115,14 +121,21 @@ class ProgramDialog(tk.Toplevel):
         pad = dict(padx=8, pady=4)
 
         info = job.info
-        ttk.Label(self, text=f"動画: {os.path.basename(job.path)}", font=("", 10, "bold")).grid(row=0, column=0, columnspan=3, sticky="w", **pad)
-        det = f"長さ {human_dur(info.duration)}　{info.width}×{info.height}　{'音声あり' if info.has_audio else '音声なし (無音の音声を付けます)'}"
-        try:
-            mux = imp_media.dr_plan(info.duration)["mux"]
-            if mux < imp_media.MUX_DR_MAX:
-                det += f"\n長い動画のため、DR 画質のビットレートを {mux / 1e6:.1f} Mbps に下げて作ります (本体の大きさの上限に収めるため)"
-        except imp_media.MediaError as e:
-            det += f"\n{e}"
+        ttk.Label(self, text=f"{'セット' if job.is_set else '動画'}: {os.path.basename(job.path)}", font=("", 10, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", **pad)
+        if job.is_set:
+            pk = job.pack
+            det = (f"変換済みのセット　長さ {human_dur(info.duration)}　DR {pk.dr['mux'] / 1e6:.1f} Mbps / モバイル {pk.mobile['mux'] / 1e6:.1f} Mbps　"
+                   f"{'サムネイルあり' if pk.thumb else 'サムネイルなし'}\n映像と音声は変換済みです。番組名などは変えられます "
+                   f"(放送局を変えると、一覧に出る局の表示だけが変わります)")
+        else:
+            det = f"長さ {human_dur(info.duration)}　{info.width}×{info.height}　{'音声あり' if info.has_audio else '音声なし (無音の音声を付けます)'}"
+            try:
+                mux = imp_media.dr_plan(info.duration)["mux"]
+                if mux < imp_media.MUX_DR_MAX:
+                    det += f"\n長い動画のため、DR 画質のビットレートを {mux / 1e6:.1f} Mbps に下げて作ります (本体の大きさの上限に収めるため)"
+            except imp_media.MediaError as e:
+                det += f"\n{e}"
         ttk.Label(self, text=det, foreground="#555").grid(row=1, column=0, columnspan=3, sticky="w", padx=8)
 
         body = ttk.Frame(self)
@@ -220,7 +233,8 @@ class ProgramDialog(tk.Toplevel):
         self.v_wide = tk.BooleanVar(value=p.wide)
         ttk.Radiobutton(af, text="16:9", variable=self.v_wide, value=True).pack(side="left")
         ttk.Radiobutton(af, text="4:3", variable=self.v_wide, value=False).pack(side="left", padx=8)
-        ttk.Label(af, text=f"(動画は {info.width * info.sar[0] / (info.height * info.sar[1]):.2f}:1 → 黒帯を付けて収めます)", foreground="#666").pack(side="left")
+        ttk.Label(af, text="(変換済み。一覧の表示用の値です)" if job.is_set else
+                  f"(動画は {info.width * info.sar[0] / (info.height * info.sar[1]):.2f}:1 → 黒帯を付けて収めます)", foreground="#666").pack(side="left")
 
         bf = ttk.Frame(self)
         bf.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=8)
@@ -332,8 +346,8 @@ class ImportApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("nasne 録画取り込み — 動画を録画として登録")
-        self.geometry("900x860")
-        self.minsize(780, 700)
+        self.geometry("900x960")
+        self.minsize(780, 760)
         self.q = queue.Queue()
         self.cancel_ev = threading.Event()
         self.running = False
@@ -352,8 +366,13 @@ class ImportApp(tk.Tk):
         self.v_thumbkey = tk.StringVar(value=st.get("thumbkey", ""))
         self.v_scripts = tk.StringVar(value=st.get("scripts", ""))
         self.v_restart = tk.BooleanVar(value=st.get("restart", True))
+        self.v_saveset = tk.BooleanVar(value=st.get("saveset", False))          # 変換したセット (zip) を保存する
+        self.v_savemode = tk.StringVar(value=st.get("savemode", "both") if st.get("savemode") in ("both", "only") else "both")
+        self.v_savedir = tk.StringVar(value=st.get("savedir", ""))
+        self._run_only = False                              # 実行中のものが「変換だけして保存」か
         self._build()
         self._on_kind()
+        self._on_saveset()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll)
 
@@ -362,7 +381,7 @@ class ImportApp(tk.Tk):
         pad = dict(padx=8, pady=4)
         self.columnconfigure(0, weight=1)
         self.rowconfigure(2, weight=1)
-        self.rowconfigure(5, weight=1)
+        self.rowconfigure(6, weight=1)
 
         tgt = ttk.LabelFrame(self, text="1. 登録先")
         tgt.grid(row=0, column=0, sticky="ew", **pad)
@@ -420,14 +439,14 @@ class ImportApp(tk.Tk):
         sb.grid(row=0, column=1, sticky="ns")
         self.tv_ex.configure(yscrollcommand=sb.set)
 
-        vf = ttk.LabelFrame(self, text="2. 登録する動画 (ダブルクリックで「タイトル設定」)")
+        vf = ttk.LabelFrame(self, text="2. 登録する動画・変換済みのセット (ダブルクリックで「タイトル設定」)")
         vf.grid(row=2, column=0, sticky="nsew", **pad)
         vf.columnconfigure(0, weight=1)
         vf.rowconfigure(0, weight=1)
-        self.tv = ttk.Treeview(vf, columns=("title", "file", "dur", "wide"), show="headings", height=5, selectmode="browse")
-        for c, t, w in (("title", "番組名", 300), ("file", "ファイル", 260), ("dur", "長さ", 60), ("wide", "縦横比", 60)):
+        self.tv = ttk.Treeview(vf, columns=("title", "kind", "file", "dur", "wide"), show="headings", height=5, selectmode="browse")
+        for c, t, w in (("title", "番組名", 280), ("kind", "種別", 50), ("file", "ファイル", 240), ("dur", "長さ", 60), ("wide", "縦横比", 60)):
             self.tv.heading(c, text=t)
-            self.tv.column(c, width=w, minwidth=w if c in ("dur", "wide") else 120, anchor="w", stretch=c in ("title", "file"))
+            self.tv.column(c, width=w, minwidth=w if c in ("kind", "dur", "wide") else 120, anchor="w", stretch=c in ("title", "file"))
         self.tv.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(vf, command=self.tv.yview)
         sb.grid(row=0, column=1, sticky="ns")
@@ -435,12 +454,32 @@ class ImportApp(tk.Tk):
         self.tv.bind("<Double-1>", lambda e: self._edit())
         bf = ttk.Frame(vf)
         bf.grid(row=0, column=2, sticky="n", padx=6)
-        ttk.Button(bf, text="動画を追加…", command=self._add).pack(fill="x", pady=2)
+        ttk.Button(bf, text="動画・セットを追加…", command=self._add).pack(fill="x", pady=2)
         ttk.Button(bf, text="タイトル設定…", command=self._edit).pack(fill="x", pady=2)
         ttk.Button(bf, text="削除", command=self._remove).pack(fill="x", pady=2)
 
+        sf = ttk.LabelFrame(self, text="セット保存 (変換したものを zip に残す)")
+        sf.grid(row=3, column=0, sticky="ew", **pad)
+        sf.columnconfigure(1, weight=1)
+        ttk.Checkbutton(sf, text="変換したセットを zip で保存する (動画 1 本につき 1 つ。個体に依らないので暗号化しません)",
+                        variable=self.v_saveset, command=self._on_saveset).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=2)
+        mf = ttk.Frame(sf)
+        mf.grid(row=1, column=0, columnspan=3, sticky="w", padx=26)
+        self.rb_both = ttk.Radiobutton(mf, text="nasne に送りつつ保存", variable=self.v_savemode, value="both", command=self._on_saveset)
+        self.rb_both.pack(side="left")
+        self.rb_only = ttk.Radiobutton(mf, text="変換だけして保存 (nasne には送らない。登録先の指定は要らない)", variable=self.v_savemode,
+                                       value="only", command=self._on_saveset)
+        self.rb_only.pack(side="left", padx=14)
+        ttk.Label(sf, text="保存先").grid(row=2, column=0, sticky="e")
+        self.e_savedir = ttk.Entry(sf, textvariable=self.v_savedir)
+        self.e_savedir.grid(row=2, column=1, sticky="ew", padx=4, pady=2)
+        self.b_savedir = ttk.Button(sf, text="選択…", command=lambda: self._pick_dir(self.v_savedir, "セット (zip) の保存先フォルダ"))
+        self.b_savedir.grid(row=2, column=2, padx=4)
+        ttk.Label(sf, text="保存したセットは「動画・セットを追加…」で選ぶと、変換を飛ばしてそのまま nasne に送れます。空き容量は動画の DR 画質の大きさ + 2 割ほど要ります",
+                  foreground="#666").grid(row=3, column=1, columnspan=2, sticky="w")
+
         op = ttk.LabelFrame(self, text="詳細設定")
-        op.grid(row=3, column=0, sticky="ew", **pad)
+        op.grid(row=4, column=0, sticky="ew", **pad)
         op.columnconfigure(1, weight=1)
         ttk.Label(op, text="作業フォルダ").grid(row=0, column=0, sticky="e")
         ttk.Entry(op, textvariable=self.v_work).grid(row=0, column=1, sticky="ew", padx=4, pady=2)
@@ -463,7 +502,7 @@ class ImportApp(tk.Tk):
         self.cb_restart.grid(row=6, column=0, columnspan=3, sticky="w", padx=6, pady=2)
 
         rf = ttk.Frame(self)
-        rf.grid(row=4, column=0, sticky="ew", **pad)
+        rf.grid(row=5, column=0, sticky="ew", **pad)
         rf.columnconfigure(1, weight=1)
         self.b_start = ttk.Button(rf, text="登録を開始", command=self._start)
         self.b_start.grid(row=0, column=0, padx=(0, 8))
@@ -475,7 +514,7 @@ class ImportApp(tk.Tk):
         ttk.Label(rf, textvariable=self.v_status).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         lf = ttk.LabelFrame(self, text="ログ")
-        lf.grid(row=5, column=0, sticky="nsew", **pad)
+        lf.grid(row=6, column=0, sticky="nsew", **pad)
         lf.columnconfigure(0, weight=1)
         lf.rowconfigure(0, weight=1)
         self.log = tk.Text(lf, height=8, wrap="word", state="disabled")
@@ -490,6 +529,14 @@ class ImportApp(tk.Tk):
         (self.f_ssh if ssh else self.f_hdd).grid()
         (self.f_hdd if ssh else self.f_ssh).grid_remove()
         self.cb_restart.state(["!disabled"] if ssh else ["disabled"])
+
+    def _on_saveset(self):
+        """セット保存のスイッチ・モードに合わせて、入力欄と開始ボタンの表示を変える。"""
+        on = bool(self.v_saveset.get())
+        for w in (self.rb_both, self.rb_only, self.e_savedir, self.b_savedir):
+            w.state(["!disabled"] if on else ["disabled"])
+        if not self.running:
+            self.b_start.configure(text="変換して保存を開始" if on and self.v_savemode.get() == "only" else "登録を開始")
 
     def _pick_file(self, var, title):
         p = filedialog.askopenfilename(title=title, parent=self)
@@ -525,7 +572,8 @@ class ImportApp(tk.Tk):
     def _save(self):
         save_settings(dict(kind=self.v_kind.get(), host=self.v_host.get(), user=self.v_user.get(), key=self.v_key.get(),
                            port=self.v_port.get(), hdd=self.v_hdd.get(), sys1=self.v_sys1.get(), work=self.v_work.get(),
-                           thumbkey=self.v_thumbkey.get(), scripts=self.v_scripts.get(), restart=bool(self.v_restart.get())))
+                           thumbkey=self.v_thumbkey.get(), scripts=self.v_scripts.get(), restart=bool(self.v_restart.get()),
+                           saveset=bool(self.v_saveset.get()), savemode=self.v_savemode.get(), savedir=self.v_savedir.get()))
 
     def _on_close(self):
         if self.running:
@@ -598,8 +646,8 @@ class ImportApp(tk.Tk):
         for i in self.tv.get_children():
             self.tv.delete(i)
         for k, j in enumerate(self.jobs):
-            self.tv.insert("", "end", iid=str(k), values=(j.program.title, os.path.basename(j.path), human_dur(j.info.duration),
-                                                         "16:9" if j.program.wide else "4:3"))
+            self.tv.insert("", "end", iid=str(k), values=(j.program.title, "セット" if j.is_set else "動画", os.path.basename(j.path),
+                                                         human_dur(j.info.duration), "16:9" if j.program.wide else "4:3"))
 
     def add_videos(self, paths):
         added = 0
@@ -607,17 +655,21 @@ class ImportApp(tk.Tk):
             if any(os.path.abspath(p) == os.path.abspath(j.path) for j in self.jobs):
                 continue
             try:
-                info = imp_media.probe(p)
-                imp_media.dr_plan(info.duration)
+                if imp_set.is_set_path(p):
+                    job = imp_run.Job.from_set(p)                 # 変換済みのセット。番組情報はセットの中身
+                else:
+                    info = imp_media.probe(p)
+                    imp_media.dr_plan(info.duration)
+                    title = info.title or os.path.splitext(os.path.basename(p))[0]
+                    first = self.jobs[0].program if self.jobs else None
+                    prog = imp_db.Program(title=title, channel=first.channel if first else "PC取り込み",
+                                          genres=list(first.genres) if first else [("f", "f")], start=info.mtime, wide=info.wide,
+                                          station=first.station if first else None)
+                    job = imp_run.Job(p, prog, info)
             except KNOWN_ERRORS as e:
-                messagebox.showwarning("動画を追加できません", f"{os.path.basename(p)}\n{e}", parent=self)
+                messagebox.showwarning("追加できません", f"{os.path.basename(p)}\n{e}", parent=self)
                 continue
-            title = info.title or os.path.splitext(os.path.basename(p))[0]
-            first = self.jobs[0].program if self.jobs else None
-            prog = imp_db.Program(title=title, channel=first.channel if first else "PC取り込み",
-                                  genres=list(first.genres) if first else [("f", "f")], start=info.mtime, wide=info.wide,
-                                  station=first.station if first else None)
-            self.jobs.append(imp_run.Job(p, prog, info))
+            self.jobs.append(job)
             added += 1
         self._refresh_videos()
         return added
@@ -626,7 +678,7 @@ class ImportApp(tk.Tk):
         if self.running:
             messagebox.showinfo("動画を追加", "登録中は動画を追加できません。終わってから追加してください", parent=self)
             return
-        ps = filedialog.askopenfilenames(title="登録する動画", filetypes=VIDEO_TYPES, parent=self)
+        ps = filedialog.askopenfilenames(title="登録する動画、または変換済みのセット (zip)", filetypes=VIDEO_TYPES, parent=self)
         if ps and self.add_videos(ps):
             last = str(len(self.jobs) - 1)
             self.tv.selection_set(last)
@@ -666,6 +718,7 @@ class ImportApp(tk.Tk):
     def _set_busy(self):
         self.b_start.configure(state="disabled" if self.running else "normal")
         self.b_cancel.configure(state="normal" if self.running else "disabled")
+        self._on_saveset()
 
     def _cancel(self):
         self.cancel_ev.set()
@@ -674,28 +727,49 @@ class ImportApp(tk.Tk):
     def _start(self, confirm=True):
         if self.running:
             return
+        save = bool(self.v_saveset.get())
+        only = save and self.v_savemode.get() == "only"          # 変換してセットを保存するだけ (nasne には送らない)
         try:
-            target, opts = self.make_target(), self.make_options()
+            target = None if only else self.make_target()
+            opts = self.make_options()
             if not self.jobs:
-                raise imp_run.RunError("登録する動画を追加してください")
+                raise imp_run.RunError("変換する動画を追加してください" if only else "登録する動画を追加してください")
+            if save:
+                opts.save_dir = self.v_savedir.get().strip()
+                if not opts.save_dir:
+                    raise imp_run.RunError("セットの保存先フォルダを選んでください")
+            opts.send = not only
+            if only and all(j.is_set for j in self.jobs):
+                raise imp_run.RunError("変換済みのセット (zip) だけです。変換して保存する動画を追加してください")
             for j in self.jobs:
                 j.program = imp_db.validate(j.program)
         except KNOWN_ERRORS as e:
-            messagebox.showwarning("登録できません", str(e), parent=self)
+            messagebox.showwarning("登録できません" if not only else "保存できません", str(e), parent=self)
             return
         if confirm:
-            lines = [f"登録先: {target.describe()}", f"動画: {len(self.jobs)} 本"] + [f"　・{j.program.title}" for j in self.jobs[:6]]
-            if target.kind == "ssh":
-                lines.append("\n登録後に nasne を再起動します (録画・ダビング・再生中でないことを確認してください)。" if opts.restart
-                             else "\n再起動はしません。録画 DB は、次に電源を入れ直したときに反映されます。")
+            nset = sum(1 for j in self.jobs if j.is_set)
+            if only:
+                lines = ["変換して、セット (zip) を保存します。nasne には送りません。", f"保存先: {opts.save_dir}"]
             else:
-                lines.append("\nHDD に直接書き込みます。終わったら HDD を本体に戻してください。")
-            lines.append("録画 DB の控えを先に保存します。")
-            if not messagebox.askokcancel("登録を開始", "\n".join(lines), parent=self):
+                lines = [f"登録先: {target.describe()}"]
+                if save:
+                    lines.append(f"セットの保存先: {opts.save_dir}")
+            lines += [f"動画・セット: {len(self.jobs)} 本"] + [f"　・{j.program.title}{'  (変換済みのセット)' if j.is_set else ''}" for j in self.jobs[:6]]
+            if only and nset:
+                lines.append(f"\n※ 変換済みのセット {nset} 本は、保存の対象外です (飛ばします)。")
+            if not only:
+                if target.kind == "ssh":
+                    lines.append("\n登録後に nasne を再起動します (録画・ダビング・再生中でないことを確認してください)。" if opts.restart
+                                 else "\n再起動はしません。録画 DB は、次に電源を入れ直したときに反映されます。")
+                else:
+                    lines.append("\nHDD に直接書き込みます。終わったら HDD を本体に戻してください。")
+                lines.append("録画 DB の控えを先に保存します。")
+            if not messagebox.askokcancel("変換して保存を開始" if only else "登録を開始", "\n".join(lines), parent=self):
                 return
         self._save()
         self.cancel_ev.clear()
         self.running = True
+        self._run_only = only
         self._set_busy()
         self.pb["value"] = 0
         self.v_status.set("開始しています…")
@@ -735,23 +809,34 @@ class ImportApp(tk.Tk):
                     self._log_line("接続確認: " + m[1])
                     messagebox.showwarning("接続確認", m[1], parent=self)
                 elif k == "done":
+                    res, only = m[1], self._run_only
+                    sent = [r for r in res if r.get("rec_path")]
+                    saved = [r for r in res if r.get("set_path")]
                     self.running = False
                     self._set_busy()
                     self.pb["value"] = 1000
-                    self.v_status.set(f"完了: {len(m[1])} 本を登録しました")
-                    self.jobs = []
+                    self.v_status.set(f"完了: {len(saved)} 本のセットを保存しました" if only else f"完了: {len(sent)} 本を登録しました")
+                    self.jobs = [j for j in self.jobs if j.is_set] if only else []        # 保存の対象外にしたセットは残す
                     self._refresh_videos()
                     self._log_line("完了:")
-                    for r in m[1]:
-                        self._log_line(f"  {r['rec_path']}  「{r['title']}」  {human_dur(r['duration'])}")
-                    self.after(300, self._check)               # 登録済みの録画の一覧を読み直す
+                    for r in res:
+                        self._log_line((f"  {r['rec_path']}  " if r.get("rec_path") else "  ") + f"「{r['title']}」  {human_dur(r['duration'])}"
+                                       + (f"  → セット: {r['set_path']}" if r.get("set_path") else ""))
+                    if sent:
+                        self.after(300, self._check)           # 登録済みの録画の一覧を読み直す
                     if not getattr(self, "quiet", False):
-                        messagebox.showinfo("完了", "録画として登録しました:\n" + "\n".join(f"・{r['title']}" for r in m[1])
-                                            + "\n\n公式アプリ・HBe の録画一覧に出ます (出ないときはアプリを開き直してください)。", parent=self)
+                        if only:
+                            messagebox.showinfo("完了", "変換して、セット (zip) を保存しました:\n" + "\n".join(f"・{r['set_path']}" for r in saved)
+                                                + "\n\nこの zip は「動画・セットを追加…」で選ぶと、変換を飛ばしてそのまま nasne に送れます。", parent=self)
+                        else:
+                            msg = "録画として登録しました:\n" + "\n".join(f"・{r['title']}" for r in sent)
+                            if saved:
+                                msg += "\n\nセットも保存しました:\n" + "\n".join(f"・{r['set_path']}" for r in saved)
+                            messagebox.showinfo("完了", msg + "\n\n公式アプリ・HBe の録画一覧に出ます (出ないときはアプリを開き直してください)。", parent=self)
                 elif k == "cancelled":
                     self.running = False
                     self._set_busy()
-                    self.v_status.set("中止しました (送りかけのファイルは消しました)")
+                    self.v_status.set("中止しました (送りかけのファイルと、書きかけのセットは消しました)")
                     self._log_line("中止しました")
                 elif k == "error":
                     self.running = False

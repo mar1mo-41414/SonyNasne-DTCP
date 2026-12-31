@@ -10,11 +10,14 @@ import datetime
 import hashlib
 import os
 import shutil
+import json
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -23,8 +26,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
 import imp_db       # noqa: E402
 import imp_media    # noqa: E402
 import imp_run      # noqa: E402
+import imp_set      # noqa: E402
 import imp_target   # noqa: E402
 import nasne_dat_decrypt as dd   # noqa: E402
+import nasne_thumb as nt   # noqa: E402
 import ts_stream    # noqa: E402
 import fix_ts       # noqa: E402
 
@@ -607,6 +612,453 @@ class TestEndToEnd(Base):
         with self.assertRaises(imp_media.MediaError):
             imp_run.run(t, [j], self.opts(), log=lambda s: None)
         self.assertEqual(imp_db.BucketDb.load(t, MOD).entries(), [])
+
+
+# --------------------------------------------------------------------------- 変換済みのセット (zip)
+
+def fake_ts(packets, seed=0):
+    return b"".join(bytes([0x47, (i + seed) & 0xFF]) + bytes([(i * 7 + seed) & 0xFF]) * 186 for i in range(packets))
+
+
+def make_set(tmp, dest, title="試験の番組", packets=(40, 10), thumbs=2, station=None):
+    """imp_set.SetWriter で、中身が作り物のセットを書く。戻り値: (zip のパス, Program, SourceInfo, {画質: TS の bytes})"""
+    w = imp_set.SetWriter(dest, title)
+    raw = {}
+    for kind, n, mux in (("dr", packets[0], 12_000_000), ("mobile", packets[1], 2_400_000)):
+        raw[kind] = fake_ts(n, 3 if kind == "dr" else 5)
+        ts = os.path.join(tmp, f"{kind}.ts")
+        with open(ts, "wb") as f:
+            f.write(raw[kind])
+        w.add_quality(kind, ts, mux, {"000.dat": b"index-" + kind.encode(), "005.dat": bytes(range(20))})
+    if thumbs:
+        m = struct.pack(">I", thumbs) + b"".join(struct.pack(">I", 0x03000000 + k) for k in range(thumbs))
+        w.add_thumbs(m, [bytes([k + 1]) * nt.FRAME for k in range(thumbs)], thumbs)
+    prog = imp_db.Program(title=title, short="概要", details=[("番組内容", "詳細"), ("出演者", "誰か")], genres=[("7", "f"), ("1", "f")],
+                          channel="チャンネル", start=imp_db.parse_start("2026-12-29 20:00"), wide=False, station=station)
+    info = imp_media.SourceInfo("/元の場所/動画.mp4", 12.5, 640, 360, (1, 1), True, 1700000000, title)
+    return w.close(prog, info), prog, info, raw
+
+
+class TestSetFormat(Base):
+    def setUp(self):
+        super().setUp()
+        self.dest = os.path.join(self.tmp, "sets")
+
+    def rewrite(self, src, dst, drop=(), change=None, add=None):
+        """zip の項目を 1 つ消す・書き換える・足して別の zip にする (壊れたセットを作る)。"""
+        with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w") as zo:
+            for it in zi.infolist():
+                if it.filename in drop:
+                    continue
+                data = zi.read(it.filename)
+                if change and it.filename in change:
+                    data = change[it.filename](data)
+                zo.writestr(it.filename, data)
+            for k, v in (add or {}).items():
+                zo.writestr(k, v)
+        return dst
+
+    @staticmethod
+    def write_text(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+
+    def manifest(self, fn):
+        def edit(data):
+            m = json.loads(data.decode("utf-8"))
+            fn(m)
+            return json.dumps(m, ensure_ascii=False).encode("utf-8")
+        return {imp_set.MANIFEST: edit}
+
+    def test_roundtrip(self):
+        st = imp_db.Station(0x7881, 0x7881, 0xDE08, 21, 2, "教育")
+        path, prog, info, raw = make_set(self.tmp, self.dest, station=st, packets=(30000, 10))      # 30000 パケット = 4 MiB の塊をまたぐ
+        self.assertEqual(os.listdir(self.dest), [os.path.basename(path)])                        # .part は残らない
+        self.assertEqual(os.path.basename(path), "試験の番組.zip")
+        with zipfile.ZipFile(path) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(z.getinfo("dr/video.ts").compress_type, zipfile.ZIP_STORED)           # TS は圧縮しない
+            self.assertEqual(sorted(z.namelist()), sorted([
+                imp_set.MANIFEST, "dr/video.ts", "dr/index/000.dat", "dr/index/005.dat", "mobile/video.ts", "mobile/index/000.dat",
+                "mobile/index/005.dat", "thumb/002.dat", "thumb/frames.bin"]))
+        s = imp_set.read_set(path)
+        self.assertEqual(s.program, imp_db.validate(prog))                                          # 局・詳細・ジャンル・日時まで同じ
+        self.assertEqual((s.info.duration, s.info.width, s.info.height, s.info.sar, s.info.has_audio, s.info.mtime),
+                         (12.5, 640, 360, (1, 1), True, 1700000000))
+        self.assertEqual((s.dr["mux"], s.dr["packets"], s.mobile["mux"], s.mobile["packets"]), (12_000_000, 30000, 2_400_000, 10))
+        self.assertEqual(s.body_size(), 30010 * 192)
+        with imp_set.open_set(path) as f:
+            seen = []
+            for kind in ("dr", "mobile"):
+                out = os.path.join(self.tmp, f"out_{kind}.ts")
+                f.extract_ts(kind, out, progress=seen.append)
+                with open(out, "rb") as g:
+                    self.assertEqual(g.read(), raw[kind])
+                self.assertEqual(f.index_files(kind), {"000.dat": b"index-" + kind.encode(), "005.dat": bytes(range(20))})
+            self.assertEqual(seen[-1], 1.0)
+            m, frames, n = f.thumbs()
+            self.assertEqual((n, len(m)), (2, 12))
+            self.assertEqual([bytes(x) for x in frames], [bytes([1]) * nt.FRAME, bytes([2]) * nt.FRAME])
+
+    def test_without_thumbs_and_names_do_not_collide(self):
+        p1 = make_set(self.tmp, self.dest, thumbs=0)[0]
+        p2 = make_set(self.tmp, self.dest, thumbs=0)[0]
+        self.assertEqual((os.path.basename(p1), os.path.basename(p2)), ("試験の番組.zip", "試験の番組 (2).zip"))
+        with imp_set.open_set(p1) as f:
+            self.assertIsNone(f.info.thumb)
+            self.assertIsNone(f.thumbs())
+
+    def test_safe_name(self):
+        self.assertEqual(imp_set.safe_name('a/b\\c:d*e?f"g<h>i|j'), "a_b_c_d_e_f_g_h_i_j")
+        self.assertEqual(imp_set.safe_name("  ..  "), "nasne-set")
+        self.assertEqual(imp_set.safe_name("CON"), "_CON")
+        self.assertEqual(imp_set.safe_name("あ" * 200), "あ" * 80)
+        self.assertEqual(imp_set.safe_name("外字\ue0b0入り"), "外字_入り")
+
+    def test_program_dict_roundtrip(self):
+        st = imp_db.Station(0x7880, 0x7880, 0xDE00, 31, 3, "総合")
+        p = imp_db.validate(imp_db.Program("名", "概要", [("見出し", "本文")], [("3", "f")], "局", 1800000000, False, st))
+        self.assertEqual(imp_set.program_from_dict(json.loads(json.dumps(imp_set.program_to_dict(p)))), p)
+        q = imp_db.validate(imp_db.Program("駅なし"))
+        self.assertIsNone(imp_set.program_from_dict(imp_set.program_to_dict(q)).station)
+        with self.assertRaises(imp_set.SetError):
+            imp_set.program_from_dict({"title": "", "start": 5})                 # 番組名なし
+        with self.assertRaises(imp_set.SetError):
+            imp_set.program_from_dict({"title": "x", "start": "あした"})
+
+    def test_rejects_broken_sets(self):
+        good = make_set(self.tmp, self.dest)[0]
+        bad = os.path.join(self.tmp, "bad.zip")
+        cases = {
+            "zip でない": lambda: self.write_text(bad, "zip ではない"),
+            "manifest なし": lambda: self.rewrite(good, bad, drop={imp_set.MANIFEST}),
+            "manifest が JSON でない": lambda: self.rewrite(good, bad, change={imp_set.MANIFEST: lambda d: "{ぶっ壊れ".encode()}),
+            "別の形式": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m.update(format="他のもの"))),
+            "新しすぎる版": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m.update(version=99))),
+            "パケット数と TS の大きさが合わない": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m["dr"].update(packets=41))),
+            "TS が無い": lambda: self.rewrite(good, bad, drop={"mobile/video.ts"}),
+            "索引が無い": lambda: self.rewrite(good, bad, drop={"dr/index/005.dat"}),
+            "索引の名前がパスをたどる": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m["dr"].update(index=["../../x"])),
+                                                           add={"dr/index/../../x": b"x"}),
+            "muxrate が範囲外": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m["dr"].update(mux=10 ** 12))),
+            "サムネイルの画像が足りない": lambda: self.rewrite(good, bad, change={"thumb/frames.bin": lambda d: d[:-1]}),
+            "元動画の長さが負": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m["source"].update(duration=-3))),
+            "番組名が空": lambda: self.rewrite(good, bad, change=self.manifest(lambda m: m["program"].update(title=""))),
+            "manifest が大きすぎる": lambda: self.rewrite(good, bad, change={imp_set.MANIFEST: lambda d: d + b" " * (imp_set.MAX_MANIFEST + 1)}),
+        }
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                with self.assertRaises(imp_set.SetError):
+                    imp_set.read_set(bad)
+                if os.path.exists(bad):
+                    os.remove(bad)
+        with self.assertRaises(imp_set.SetError):
+            imp_set.read_set(os.path.join(self.tmp, "無い.zip"))
+        self.assertIsNotNone(imp_set.read_set(good))                              # 元のセットは無傷
+
+    def test_corrupt_ts_is_detected_on_extract(self):
+        path = make_set(self.tmp, self.dest, packets=(300, 10))[0]
+        with zipfile.ZipFile(path) as z:
+            zi = z.getinfo("dr/video.ts")
+        with open(path, "rb") as f:
+            f.seek(zi.header_offset + 26)
+            nlen, xlen = struct.unpack("<HH", f.read(4))
+        with open(path, "r+b") as f:
+            f.seek(zi.header_offset + 30 + nlen + xlen + 1000)
+            f.write(b"\x99")                                                      # TS の途中の 1 バイトを壊す
+        self.assertEqual(imp_set.read_set(path).dr["packets"], 300)               # 読むだけなら気づかない (CRC は取り出すときに見る)
+        with imp_set.open_set(path) as f:
+            with self.assertRaises(imp_set.SetError):
+                f.extract_ts("dr", os.path.join(self.tmp, "x.ts"))
+
+    def test_abort_cancel_and_incomplete(self):
+        ts = os.path.join(self.tmp, "t.ts")
+        with open(ts, "wb") as f:
+            f.write(fake_ts(30000))
+        w = imp_set.SetWriter(self.dest, "途中でやめる")
+        self.assertEqual(os.listdir(self.dest), ["途中でやめる.zip.part"])
+        w.add_quality("dr", ts, 12_000_000, {"000.dat": b"x"})
+        with self.assertRaises(imp_set.Cancelled):
+            w.add_quality("mobile", ts, 2_400_000, {"000.dat": b"x"}, cancel=lambda: True)
+        w.abort()
+        w.abort()                                                                 # 何度呼んでもよい
+        self.assertEqual(os.listdir(self.dest), [])
+        w = imp_set.SetWriter(self.dest, "足りない")
+        w.add_quality("dr", ts, 12_000_000, {"000.dat": b"x"})
+        with self.assertRaises(imp_set.SetError):                                 # モバイル画質が無いまま閉じられない
+            w.close(imp_db.Program("足りない"), imp_media.SourceInfo("x", 5, 2, 2, (1, 1), True, 0, ""))
+        w.abort()
+        self.assertEqual(os.listdir(self.dest), [])
+
+    def test_writer_rejects_bad_input(self):
+        ts = os.path.join(self.tmp, "t.ts")
+        with open(ts, "wb") as f:
+            f.write(b"\x47" * 189)
+        w = imp_set.SetWriter(self.dest, "x")
+        with self.assertRaises(imp_set.SetError):
+            w.add_quality("dr", ts, 12_000_000, {"000.dat": b"x"})                 # 188 の倍数でない
+        with open(ts, "wb") as f:
+            f.write(b"\x47" * 188)
+        with self.assertRaises(imp_set.SetError):
+            w.add_quality("dr", ts, 12_000_000, {"../evil": b"x"})                 # 索引の名前が不正
+        with self.assertRaises(imp_set.SetError):
+            w.add_thumbs(b"\0" * 8, [bytes(nt.FRAME)], 2)                         # 個数と合わない
+        w.abort()
+
+    def test_unwritable_destination(self):
+        blocker = os.path.join(self.tmp, "ファイル")
+        open(blocker, "w").close()
+        with self.assertRaises(imp_set.SetError):
+            imp_set.SetWriter(os.path.join(blocker, "下"), "x")                    # フォルダを作れない
+
+
+@unittest.skipUnless(HAVE_FFMPEG and MOD is not None, "ffmpeg か SonyNasne-debian が無い")
+class TestSetEndToEnd(unittest.TestCase):
+    """実際に変換して、セットの保存と取り込みを通しで確かめる。変換は 1 回で、結果を各テストで使い回す。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="imp-set-")
+        cls.sets = os.path.join(cls.tmp, "sets")
+        cls.clip = os.path.join(cls.tmp, "c.mp4")
+        make_clip(cls.clip, 4)
+        cls.station = TestStation.E
+        # 変換して送りながら保存する (A)
+        cls.root_a = make_hdd(os.path.join(cls.tmp, "hddA"))
+        cls.log_a = []
+        cls.res_a = imp_run.run(imp_target.LocalTarget(cls.root_a), [cls.video_job()], cls.opts(save_dir=cls.sets), log=cls.log_a.append)
+        cls.zip = cls.res_a[0]["set_path"]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    @classmethod
+    def opts(cls, **kw):
+        return imp_run.Options(dtcp_id=FAKE_ID, work_dir=cls.tmp, backup_dir=os.path.join(cls.tmp, "bk"), **kw)
+
+    @classmethod
+    def video_job(cls, title="セットの通し試験"):
+        info = imp_media.probe(cls.clip)
+        return imp_run.Job(cls.clip, imp_db.Program(title=title, short="概要", details=[("番組内容", "詳細"), ("出演者", "誰か")],
+                                                    genres=[("7", "f")], channel=cls.station.name, start=imp_db.parse_start("2026-12-29 20:00"),
+                                                    wide=info.wide, station=cls.station), info)
+
+    def hdd(self, name):
+        root = make_hdd(os.path.join(self.tmp, name))
+        self.addCleanup(shutil.rmtree, root, True)
+        return root, imp_target.LocalTarget(root)
+
+    def dir_of(self, root, *parts):
+        return os.path.join(root, imp_target.ROOT_DIR, "00", *parts)
+
+    def test_saved_while_sending(self):
+        self.assertEqual([r["rec_path"] for r in self.res_a], ["00/00"])
+        self.assertEqual(os.listdir(self.sets), ["セットの通し試験.zip"])
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])        # 作業フォルダは消える
+        self.assertTrue(any("セットを保存しました" in x for x in self.log_a))
+        self.assertEqual([x[1] for x in imp_db.BucketDb.load(imp_target.LocalTarget(self.root_a), MOD).listing()], ["セットの通し試験"])
+
+    def test_set_content(self):
+        s = imp_set.read_set(self.zip)
+        self.assertEqual(s.program.title, "セットの通し試験")
+        self.assertEqual(s.program.station, self.station)
+        self.assertEqual((s.dr["mux"], s.mobile["mux"]), (12_000_000, imp_media.MUX_MOBILE))
+        self.assertGreaterEqual(s.thumb["count"], 1)
+        with imp_set.open_set(self.zip) as f:
+            for kind, video in (("dr", "mpeg2video,1440,1080"), ("mobile", "h264,720,480")):
+                out = os.path.join(self.tmp, f"c_{kind}.ts")
+                f.extract_ts(kind, out)
+                r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", out],
+                                   capture_output=True, text=True)
+                self.assertTrue(any(x.startswith(video) for x in r.stdout.split()), r.stdout)
+                self.assertTrue(any(x.startswith("aac") for x in r.stdout.split()), r.stdout)
+                self.assertEqual(TestEndToEnd.ts_ids(out), (0x7881, 0xDE08, 0xDE08))               # 局の指定が TS に入っている
+                with open(out, "rb") as g:                                                       # 暗号化されていない (同期バイトが並ぶ)
+                    d = g.read(188 * 50)
+                self.assertTrue(all(d[i] == 0x47 for i in range(0, len(d), 188)))
+
+    def test_import_matches_direct_registration(self):
+        """セットから取り込んだ録画は、変換して直接登録した録画と、本体・索引・サムネイル・DB のエントリまで同じ。"""
+        root_b, tb = self.hdd("hddB")
+        imp_run.run(tb, [imp_run.Job.from_set(self.zip)], self.opts(), log=lambda s: None)
+        for sub in ("0001", "0004", "0000"):
+            self.assertEqual(tree_hash(self.dir_of(self.root_a, "00", sub)), tree_hash(self.dir_of(root_b, "00", sub)), sub)
+        a = imp_db.BucketDb.load(imp_target.LocalTarget(self.root_a), MOD).entries()[0]
+        b = imp_db.BucketDb.load(tb, MOD).entries()[0]
+        self.assertEqual(ET.tostring(a), ET.tostring(b))
+        # 復号した DR は、セットの TS と一致する
+        out = os.path.join(self.tmp, "dec_b.ts")
+        with open(out, "wb") as o:
+            dd.decrypt_file(os.path.join(self.dir_of(root_b, "00", "0001", "0000", "000.dat")), o, dd.base_key(FAKE_ID), fb=None, strip_ts=True)
+        ref = os.path.join(self.tmp, "ref_dr.ts")
+        with imp_set.open_set(self.zip) as f:
+            f.extract_ts("dr", ref)
+        with open(out, "rb") as x, open(ref, "rb") as y:
+            self.assertEqual(x.read(), y.read())
+
+    def test_import_to_other_unit_uses_its_id(self):
+        """暗号化は取り込む側の個体 ID で行う (セットは個体に依らない)。"""
+        other = bytes.fromhex("a1b2c3d4e5")
+        root_c, tc = self.hdd("hddC")
+        o = self.opts()
+        o.dtcp_id = other
+        imp_run.run(tc, [imp_run.Job.from_set(self.zip)], o, log=lambda s: None)
+        path = self.dir_of(root_c, "00", "0001", "0000", "000.dat")
+        same = os.path.join(self.tmp, "same.ts")
+        with open(same, "wb") as w:
+            dd.decrypt_file(path, w, dd.base_key(other), fb=None, strip_ts=True)
+        with open(same, "rb") as f:
+            self.assertEqual(f.read(1), b"\x47")
+        self.assertNotEqual(tree_hash(self.dir_of(self.root_a, "00", "0001")), tree_hash(self.dir_of(root_c, "00", "0001")))
+
+    def test_edit_program_before_import(self):
+        root_d, td = self.hdd("hddD")
+        j = imp_run.Job.from_set(self.zip)
+        j.program.title, j.program.short, j.program.genres = "取り込み時に直した名前", "直した概要", [("3", "f")]
+        j.program.station, j.program.channel = None, "PC取り込み"
+        imp_run.run(td, [j], self.opts(), log=lambda s: None)
+        e = imp_db.BucketDb.load(td, MOD).entries()[0]
+        self.assertEqual(e.findtext("evt_inf_tbl/evt_inf/evt_name"), "取り込み時に直した名前")
+        self.assertEqual(e.findtext("evt_inf_tbl/evt_inf/evt_desc_short"), "直した概要")
+        self.assertEqual((e.findtext("nw_id"), e.findtext("svc_id"), e.findtext("ch_name")), ("7880", "de00", "PC取り込み"))
+        self.assertEqual(tree_hash(self.dir_of(self.root_a, "00", "0004")), tree_hash(self.dir_of(root_d, "00", "0004")))   # 映像は同じ
+
+    def test_import_without_thumbnail_key(self):
+        root_e, te = self.hdd("hddE")
+        os.environ.pop("NASNE_THUMB_KEY")
+        saved = imp_run.nt.DART_REL
+        imp_run.nt.DART_REL = os.path.join(self.tmp, "none.dart")
+        try:
+            logs = []
+            imp_run.run(te, [imp_run.Job.from_set(self.zip)], self.opts(), log=logs.append)
+        finally:
+            imp_run.nt.DART_REL = saved
+            os.environ["NASNE_THUMB_KEY"] = FAKE_KEY
+        self.assertEqual(imp_db.BucketDb.load(te, MOD).entries()[0].findtext("thumb_size"), "0")
+        self.assertFalse(os.path.exists(self.dir_of(root_e, "00", "0000")))
+        self.assertTrue(any("鍵が無い" in x for x in logs))
+
+    def test_set_only_needs_no_target(self):
+        sets2 = os.path.join(self.tmp, "sets2")
+        logs, prog, texts = [], [], []
+        res = imp_run.run(None, [self.video_job("送らない保存")], self.opts(save_dir=sets2, send=False), log=logs.append,
+                          progress=lambda f, t: (prog.append(f), texts.append(t)))
+        self.assertEqual([(r["rec_path"], r["cont_id"], r["api_id"]) for r in res], [(None, None, None)])
+        self.assertEqual(os.listdir(sets2), ["送らない保存.zip"])
+        s = imp_set.read_set(res[0]["set_path"])
+        self.assertEqual((s.program.title, s.dr["mux"]), ("送らない保存", 12_000_000))
+        self.assertEqual(res[0]["dr_size"], s.dr["packets"] * 192)
+        self.assertEqual(prog, sorted(prog))                                       # 進み具合が戻らない
+        self.assertEqual(prog[-1], 1.0)
+        first_save = next(f for f, t in zip(prog, texts) if "セットを保存" in t)
+        self.assertLess(first_save, 0.8)                                            # DR の保存で終わりの方まで跳ばない (まだモバイルの変換がある)
+        self.assertFalse(any("DB" in x for x in logs))                              # DB にも nasne にも触れない
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])
+        # 作った zip は、そのまま別の HDD に取り込める
+        root_f, tf = self.hdd("hddF")
+        imp_run.run(tf, [imp_run.Job.from_set(res[0]["set_path"])], self.opts(), log=lambda s: None)
+        self.assertEqual([x[1] for x in imp_db.BucketDb.load(tf, MOD).listing()], ["送らない保存"])
+
+    def test_set_only_skips_sets_and_needs_something_to_save(self):
+        sets3 = os.path.join(self.tmp, "sets3")
+        with self.assertRaises(imp_run.RunError):                                   # セットだけ → 保存するものがない
+            imp_run.run(None, [imp_run.Job.from_set(self.zip)], self.opts(save_dir=sets3, send=False), log=lambda s: None)
+        self.assertEqual(os.listdir(sets3) if os.path.isdir(sets3) else [], [])
+        for kw in (dict(send=False), dict(save_dir=sets3, send=True)):
+            with self.assertRaises(imp_run.RunError):                               # 保存先なし / 送り先なし
+                imp_run.run(None, [self.video_job()], self.opts(**kw), log=lambda s: None)
+
+    def test_failed_import_leaves_target_untouched(self):
+        root_g, _ = self.hdd("hddG")
+        before = tree_hash(root_g)
+
+        class BadMd5(imp_target.LocalTarget):
+            def md5s(self, rels, cancel=None):
+                return {r: "0" * 32 for r in rels}
+
+        with self.assertRaises(imp_run.RunError):
+            imp_run.run(BadMd5(root_g), [imp_run.Job.from_set(self.zip)], self.opts(), log=lambda s: None)
+        self.assertEqual(tree_hash(root_g), before)
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])
+
+    def test_corrupt_set_is_refused_without_touching_target(self):
+        bad = os.path.join(self.tmp, "壊れ.zip")
+        shutil.copy(self.zip, bad)
+        self.addCleanup(os.remove, bad)
+        with zipfile.ZipFile(bad) as z:
+            zi = z.getinfo("dr/video.ts")
+        with open(bad, "rb") as f:
+            f.seek(zi.header_offset + 26)
+            nlen, xlen = struct.unpack("<HH", f.read(4))
+        with open(bad, "r+b") as f:
+            f.seek(zi.header_offset + 30 + nlen + xlen + 5000)
+            f.write(b"\x00\x00\x00\x00")
+        root_h, th = self.hdd("hddH")
+        before = tree_hash(root_h)
+        with self.assertRaises(imp_run.RunError) as cm:
+            imp_run.run(th, [imp_run.Job.from_set(bad)], self.opts(), log=lambda s: None)
+        self.assertIn("壊れて", str(cm.exception))
+        self.assertEqual(tree_hash(root_h), before)
+
+    def test_failed_save_leaves_no_zip_but_keeps_finished_ones(self):
+        sets4 = os.path.join(self.tmp, "sets4")
+        orig = imp_set.SetWriter.add_quality
+
+        def broken(self_, kind, *a, **k):
+            if kind == "mobile" and self_.path.endswith("二本目.zip"):
+                raise imp_set.SetError("セットを書けません: No space left on device")
+            return orig(self_, kind, *a, **k)
+
+        imp_set.SetWriter.add_quality = broken
+        self.addCleanup(setattr, imp_set.SetWriter, "add_quality", orig)
+        logs = []
+        with self.assertRaises(imp_run.RunError) as cm:
+            imp_run.run(None, [self.video_job("一本目"), self.video_job("二本目")], self.opts(save_dir=sets4, send=False), log=logs.append)
+        self.assertIn("No space left", str(cm.exception))
+        self.assertEqual(os.listdir(sets4), ["一本目.zip"])                         # 書きかけは消え、終わった 1 本は残る
+        self.assertIsNotNone(imp_set.read_set(os.path.join(sets4, "一本目.zip")))
+        self.assertTrue(any("保存済みのセットは残してあります" in x for x in logs))
+
+    def test_failed_save_while_sending_leaves_target_untouched(self):
+        """送りつつ保存で、保存が失敗したら、送り先には何も残さず、書きかけの zip も残さない。"""
+        root_j, tj = self.hdd("hddJ")
+        before = tree_hash(root_j)
+        sets6 = os.path.join(self.tmp, "sets6")
+        orig = imp_set.SetWriter.add_quality
+
+        def broken(self_, kind, *a, **k):
+            if kind == "mobile":
+                raise imp_set.SetError("セットを書けません: No space left on device")
+            return orig(self_, kind, *a, **k)
+
+        imp_set.SetWriter.add_quality = broken
+        self.addCleanup(setattr, imp_set.SetWriter, "add_quality", orig)
+        with self.assertRaises(imp_run.RunError):
+            imp_run.run(tj, [self.video_job("保存で失敗")], self.opts(save_dir=sets6), log=lambda s: None)
+        self.assertEqual(tree_hash(root_j), before)
+        self.assertEqual(os.listdir(sets6), [])
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])
+
+    def test_cancel_while_saving(self):
+        sets5 = os.path.join(self.tmp, "sets5")
+        flag = []
+        with self.assertRaises(imp_run.Cancelled):
+            imp_run.run(None, [self.video_job("中止する")], self.opts(save_dir=sets5, send=False), log=lambda s: None,
+                        progress=lambda f, t: flag.append(1) if "セットを保存" in t else None, cancel=lambda: bool(flag))
+        self.assertEqual(os.listdir(sets5), [])
+        self.assertEqual([d for d in os.listdir(self.tmp) if d.startswith("nasne-import-")], [])
+
+    def test_mixed_video_and_set(self):
+        root_i, ti = self.hdd("hddI")
+        logs, prog = [], []
+        res = imp_run.run(ti, [imp_run.Job.from_set(self.zip), self.video_job("動画も一緒")], self.opts(), log=logs.append,
+                          progress=lambda f, t: prog.append(f))
+        self.assertEqual([r["rec_path"] for r in res], ["00/00", "00/01"])
+        self.assertEqual([r["set_path"] for r in res], [None, None])
+        self.assertEqual([x[1] for x in imp_db.BucketDb.load(ti, MOD).listing()], ["セットの通し試験", "動画も一緒"])
+        self.assertEqual(prog, sorted(prog))
 
 
 if __name__ == "__main__":
