@@ -80,6 +80,7 @@ class Options:
     restart: bool = True               # nasne は再起動して DB を反映する
     allow_busy: bool = False           # 録画中でも続ける (再起動で録画が切れる)
     save_dir: str = None               # 変換したセット (zip) を保存するフォルダ。None なら保存しない
+    verbose: bool = False              # 詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)
     gpu: bool = False                  # NVIDIA GPU を使う (デコードとモバイル画質の変換)
     send: bool = True                  # False なら nasne に送らず、セットの保存だけをする (save_dir が要る。target は None でよい)
 
@@ -170,10 +171,12 @@ class Progress:
     def __init__(self, cb, njobs):
         self.cb, self.n, self.job, self.base = cb, max(1, njobs), 0, 0.0
         self.acc, self.cur, self.t, self.hi = {}, None, time.time(), 0.0
+        self.vlog, self.said, self.began = None, 0.0, {}        # 詳しいログの出力先と、段階ごとの (開始時刻, 開始時の割合)
 
     def start_job(self, i, kind="video"):
         self.job = i
         self.W = WEIGHTS[kind]
+        self.began = {}
 
     def breakdown(self):
         """{段階: 秒}。直前の段階の分も数え終える。"""
@@ -192,6 +195,12 @@ class Progress:
         if self.cur is not None:
             self.acc[self.cur] = self.acc.get(self.cur, 0.0) + (now - self.t)
         self.cur, self.t = name, now
+        if self.vlog:
+            t0, f0 = self.began.setdefault(name, (now, frac))
+            if now - self.said >= imp_media.VERBOSE_SEC and frac > f0:
+                self.said = now
+                left = (now - t0) * max(0.0, 1.0 - frac) / (frac - f0)
+                self.vlog(f"{text} {frac * 100:.1f}% (経過 {fmt_dur(now - t0)}、この段階の残り 約 {fmt_dur(left)})")
         off = 0.0
         for k, w in self.W:
             if k == name:
@@ -230,7 +239,7 @@ def ts_part(ts, mux):
     return dict(size=n * 192, index=0, dur=int(n * 188 * 8 / mux))
 
 
-def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None, gpu=False):
+def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver=None, gpu=False, verbose=False):
     """動画 (またはセット) 1 本を用意する。
 
     動画なら DR・モバイルに変換して、188 バイトの TS・索引・サムネイルを作る。セットなら zip から取り出す。
@@ -264,7 +273,7 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
             plan = imp_media.dr_plan(info.duration)
             mux = plan["mux"]
             log(f"  DR 画質に変換 ({mux / 1e6:.1f} Mbps)")
-            imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu)
+            imp_media.make_ts(info, "dr", ts, plan, progress=lambda f: P.stage("dr", f, "DR 画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu, vlog=log if verbose else None)
             files, _ = ni.make_index(ts, "dr")
         if saver is not None:
             log("  DR 画質をセットに保存")
@@ -288,7 +297,7 @@ def prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, 
         else:
             mux = imp_media.MUX_MOBILE
             log("  モバイル画質に変換")
-            imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu)
+            imp_media.make_ts(info, "mobile", ts, None, progress=lambda f: P.stage("mo", f, "モバイル画質に変換中"), cancel=cancel, station=prog.station, gpu=gpu, vlog=log if verbose else None)
             P.stage("idx", 0.0, "索引・サムネイルを作成中")
             kf = ni.keyframes(ts)
             files, _ = ni.make_index(ts, "mobile")
@@ -418,6 +427,9 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             raise RunError("NVIDIA GPU を使えません (NVIDIA のドライバと、h264_nvenc のある ffmpeg が要ります)")
         log("NVIDIA GPU を使います (デコードとモバイル画質。DR 画質の変換は CPU)")
 
+    if opts.verbose:
+        P.vlog = log
+
     # 動画と番組情報の検査
     for j in jobs:
         j.program = imp_db.validate(j.program)
@@ -480,7 +492,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
             saver = imp_set.SetWriter(opts.save_dir, job.program.title) if (save and not job.is_set) else None
             saved = None
             try:
-                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver, opts.gpu)
+                rels, entry, parts = prepare(job, bucket_db, group, work, dtcp, thumb_key, target, mod, db, log, P, cancel, saver, opts.gpu, opts.verbose)
                 if saver is not None:
                     saved = saver.close(job.program, job.info)
                     saved_paths.append(saved)
@@ -618,6 +630,7 @@ def main(argv=None):
     ap.add_argument("--dtcp-id", help="DTCP 機器 ID (16 進 10 桁)。省略すると 00110022.dlm から読む")
     ap.add_argument("--nasne-scripts", metavar="DIR", help="SonyNasne-debian の scripts/ の場所")
     ap.add_argument("--thumb-key-file", help="サムネイルの鍵 (16 進のファイル、または thumbnail.dart)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="詳しいログ (ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間)")
     ap.add_argument("--gpu", action="store_true", help="NVIDIA GPU を使う (デコードとモバイル画質の変換)")
     ap.add_argument("--work-dir", help="作業フォルダ (動画の長さの数倍の空きが要る)")
     ap.add_argument("--no-restart", action="store_true", help="nasne を再起動しない (DB は次の起動で反映される)")
@@ -642,7 +655,7 @@ def main(argv=None):
     if (a.check or a.list_stations) and not (a.ssh or a.hdd):
         ap.error("--check と --list-stations には --ssh か --hdd が要ります")
     opts = Options(nasne_scripts=a.nasne_scripts, thumb_key_file=a.thumb_key_file, work_dir=a.work_dir, restart=not a.no_restart,
-                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu)
+                   save_dir=a.save_set, send=not a.set_only, gpu=a.gpu, verbose=a.verbose)
     logfile = imp_log.LogFile()
 
     def emit(s):

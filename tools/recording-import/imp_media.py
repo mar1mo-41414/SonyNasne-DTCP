@@ -8,11 +8,13 @@ TS は映像 PID 0x100・音声 PID 0x110・PMT PID 0x1F0 で多重化し、PMT 
 """
 import json
 import os
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "recording-index"))
@@ -28,6 +30,7 @@ MUX_MOBILE = 2_400_000
 MUX_DR_MAX = 12_000_000
 MUX_DR_MIN = 3_000_000                 # これより低いと画質が実用にならないので、長すぎる動画は断る
 AUDIO_DR, AUDIO_MOBILE = 256_000, 160_000
+VERBOSE_SEC = 30          # 詳しいログで、途中経過を書く間隔 (秒)
 
 
 class MediaError(Exception):
@@ -195,8 +198,14 @@ def build_cmd(info, kind, out_ts, plan=None, station=None, gpu=False):
     return cmd
 
 
-def run_ffmpeg(cmd, duration, progress=None, cancel=None):
-    """ffmpeg を走らせ、進み具合 (0〜1) を progress に渡す。"""
+def run_ffmpeg(cmd, duration, progress=None, cancel=None, vlog=None):
+    """ffmpeg を走らせ、進み具合 (0〜1) を progress に渡す。
+    vlog (詳しいログ) があれば、コマンド、30 秒ごとの変換速度、ffmpeg の出力も記録する。"""
+    if vlog:
+        cmd = list(cmd)
+        cmd[cmd.index("-v") + 1] = "info"
+        vlog("ffmpeg: " + shlex.join(cmd))
+    said = time.time()
     errf = tempfile.TemporaryFile()
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True, bufsize=1)
     try:
@@ -204,6 +213,9 @@ def run_ffmpeg(cmd, duration, progress=None, cancel=None):
             if cancel is not None and cancel():
                 p.kill()
                 raise Cancelled("中止しました")
+            if vlog and line.startswith("speed=") and time.time() - said >= VERBOSE_SEC:
+                said = time.time()
+                vlog(f"ffmpeg の変換速度: {line[6:].strip()}")
             if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
                 try:
                     us = int(line.split("=")[1])
@@ -214,6 +226,10 @@ def run_ffmpeg(cmd, duration, progress=None, cancel=None):
     finally:
         p.stdout.close()
         rc = p.wait()
+    if vlog:
+        errf.seek(0)
+        for s in errf.read().decode("utf-8", "replace").strip().splitlines()[-200:]:
+            vlog("  | " + s)
     if rc != 0:
         errf.seek(0)
         tail = errf.read().decode("utf-8", "replace").strip().splitlines()[-3:]
@@ -221,12 +237,12 @@ def run_ffmpeg(cmd, duration, progress=None, cancel=None):
     errf.close()
 
 
-def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=None, gpu=False):
+def make_ts(info, kind, out_ts, plan=None, progress=None, cancel=None, station=None, gpu=False, vlog=None):
     """動画から、公式アプリで音が出る形の 188 バイト TS を作る (ffmpeg → PMT 差し替え + ADTS ID)。"""
     raw = out_ts + ".raw"
     program = station.svc_id if station is not None else ts_stream.fix_ts.PROGRAM
     try:
-        run_ffmpeg(build_cmd(info, kind, raw, plan, station, gpu), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel)
+        run_ffmpeg(build_cmd(info, kind, raw, plan, station, gpu), info.duration, (lambda f: progress(f * 0.9)) if progress else None, cancel, vlog)
         try:
             ts_stream.process(raw, out_ts, kind, progress=(lambda a, b: progress(0.9 + 0.1 * a / b)) if progress else None, cancel=cancel,
                               program=program)

@@ -104,6 +104,7 @@ python tools/recording-import/imp_run.py --ssh 192.168.x.x sets/番組名.zip   
 
 ## ログと GPU
 
+- GUI の「詳しいログ」か、コマンドの `-v` で、ffmpeg のコマンドと出力、30 秒ごとの進み具合と残り時間も記録する (開始前に指定する)。
 - 実行ログは `data/logs/import-日時.log` に残る (GUI は起動ごと、コマンドは実行ごとに 1 つ)。新しい方から 5 個だけ残す。
 - NVIDIA GPU がある PC では、GUI の「NVIDIA GPU を使う」か、コマンドの `--gpu` で、入力のデコードとモバイル画質の変換を GPU にできる。DR 画質 (MPEG-2) は NVENC が対応していないので CPU のまま。GPU で作ったモバイル画質の、実機での再生は未確認。
 
