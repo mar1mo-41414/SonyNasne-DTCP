@@ -10,12 +10,15 @@ import datetime
 import hashlib
 import os
 import shutil
+import io
 import json
+import pwd
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock as mock
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -303,6 +306,43 @@ class TestDb(Base):
         self.assertEqual(got.findtext("evt_inf_tbl/evt_inf/evt_name"), "試験")
         self.assertEqual(got.findtext("rec_path"), "00/00")
 
+    def test_quotes_are_written_like_the_firmware(self):
+        """FW は本文中の " を &quot; と書く (属性の引用符は別)。FW が書き直した DB も、このツールの以前の版 (" のまま) の DB も読める。"""
+        prog = imp_db.validate(imp_db.Program(title='彼は "やあ" と言った & <b>', short='"引用" と \'単引用\'', genres=[("3", "f")]))
+        dbs = []
+        for name in ("fw", "old"):
+            root = make_hdd(os.path.join(self.tmp, name))
+            t = imp_target.LocalTarget(root)
+            db = imp_db.BucketDb.load(t, MOD)
+            db.add(imp_db.make_entry(prog, "00/00", db.next_cont_id(1000), db.next_evt_id(), 1798545600,
+                                     dict(size=192, index=1884, dur=10), dict(size=192, index=1672, dur=10), 0))
+            dbs.append((t, db))
+        t, db = dbs[0]
+        xml = imp_db.xml_bytes(db.root)
+        self.assertIn("&quot;やあ&quot;".encode(), xml)
+        self.assertNotIn('"やあ"'.encode(), xml)
+        self.assertIn(b'format_version="1"', xml)                                          # 属性の引用符は変えない
+        face, dbb, gen = db.serialize()                                                    # FW の書き方で書いた DB
+        t.write(f"00/{imp_db.FACE_DB[face]}", dbb)
+        t.write(f"00/{imp_db.FACE_GEN[face]}", gen)
+        got = imp_db.BucketDb.load(t, MOD).entries()[0]
+        self.assertEqual(got.findtext("evt_inf_tbl/evt_inf/evt_name"), '彼は "やあ" と言った & <b>')
+        self.assertEqual(got.findtext("evt_inf_tbl/evt_inf/evt_desc_short"), '"引用" と \'単引用\'')
+        t2, db2 = dbs[1]                                                                   # 以前の版の書き方 (" のまま) の DB
+        old = imp_db.xml_bytes(db2.root, quot=False)
+        self.assertIn('"やあ"'.encode(), old)
+        face, _, gen = db2.serialize()
+        t2.write(f"00/{imp_db.FACE_DB[face]}", MOD.build(old, level=9, pad=imp_db.DB_SIZE))
+        t2.write(f"00/{imp_db.FACE_GEN[face]}", gen)
+        again = imp_db.BucketDb.load(t2, MOD)
+        self.assertEqual(again.entries()[0].findtext("evt_inf_tbl/evt_inf/evt_name"), '彼は "やあ" と言った & <b>')
+        _, dbb2, _ = again.serialize()                                                     # 書き直すと FW の書き方になる
+        self.assertIn("&quot;やあ&quot;".encode(), MOD.parse(dbb2)[0])
+        with self.assertRaises(imp_db.DbError):                                            # 想定外の書き方 (&apos; など) は、従来どおり断る
+            bad = old.replace('"やあ"'.encode(), "&apos;やあ&apos;".encode())
+            t2.write(f"00/{imp_db.FACE_DB[face]}", MOD.build(bad, level=9, pad=imp_db.DB_SIZE))
+            imp_db.BucketDb.load(t2, MOD)
+
     def test_ids_do_not_collide(self):
         t = imp_target.LocalTarget(make_hdd(self.tmp))
         db = imp_db.BucketDb.load(t, MOD)
@@ -535,6 +575,17 @@ class TestEndToEnd(Base):
         self.assertIn("mpeg2video", subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", ts],
                                                    capture_output=True, text=True).stdout)
 
+    def test_quotes_in_program_survive_two_runs(self):
+        """" や & を含む番組情報を登録して、続けてもう 1 本登録できる (2 回目は、1 回目が書いた DB を読む)。"""
+        t = self.hdd()
+        j1 = self.job(title='"引用" & <符号>')
+        j1.program.short = '概要の "引用"'
+        imp_run.run(t, [j1], self.opts(), log=lambda s: None)
+        imp_run.run(t, [self.job("d.mp4", title="二本目")], self.opts(), log=lambda s: None)
+        db = imp_db.BucketDb.load(t, MOD)
+        self.assertEqual([x[1] for x in db.listing()], ['"引用" & <符号>', "二本目"])
+        self.assertEqual(db.entries()[0].findtext("evt_inf_tbl/evt_inf/evt_desc_short"), '概要の "引用"')
+
     def test_second_run_adds_after_first(self):
         t = self.hdd()
         imp_run.run(t, [self.job()], self.opts(), log=lambda s: None)
@@ -612,6 +663,78 @@ class TestEndToEnd(Base):
         with self.assertRaises(imp_media.MediaError):
             imp_run.run(t, [j], self.opts(), log=lambda s: None)
         self.assertEqual(imp_db.BucketDb.load(t, MOD).entries(), [])
+
+
+# --------------------------------------------------------------------------- sudo で起動したときの ssh
+
+class TestSudo(Base):
+    """sudo の下の root は、起動した本人の ssh の鍵を使えない。ssh だけは本人として動かす (HDD への書き込みは root のまま)。"""
+
+    def setUp(self):
+        super().setUp()
+        self.pw = pwd.getpwuid(os.getuid())
+
+    def test_invoker_only_for_root_started_by_sudo(self):
+        self.assertIsNone(imp_target.invoker())                                   # 普通の起動 (このテストは root では動かさない前提)
+        with mock.patch.object(imp_target.os, "geteuid", return_value=1000):
+            self.assertIsNone(imp_target.invoker())
+        for sudo_uid in (None, "0", "abc"):
+            with mock.patch.object(imp_target.os, "geteuid", return_value=0), mock.patch.dict(os.environ):
+                os.environ.pop("SUDO_UID", None)
+                if sudo_uid is not None:
+                    os.environ["SUDO_UID"] = sudo_uid
+                self.assertIsNone(imp_target.invoker(), sudo_uid)                  # root で直接 / SUDO_UID が root・不正
+        with mock.patch.object(imp_target.os, "geteuid", return_value=0), mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid())}):
+            self.assertEqual(imp_target.invoker().pw_name, self.pw.pw_name)
+
+    def test_ssh_is_run_as_the_invoker(self):
+        self.assertEqual(imp_target.ssh_user_kwargs(), {})
+        with mock.patch.object(imp_target.os, "geteuid", return_value=0), mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "HOME": "/root"}):
+            kw = imp_target.ssh_user_kwargs()
+        self.assertEqual((kw["user"], kw["group"]), (self.pw.pw_uid, self.pw.pw_gid))
+        self.assertEqual((kw["env"]["HOME"], kw["env"]["USER"]), (self.pw.pw_dir, self.pw.pw_name))   # 本人の ~/.ssh を見る
+        self.assertIn(self.pw.pw_gid, kw["extra_groups"])
+
+    def test_every_ssh_process_gets_it(self):
+        kh = os.path.join(self.tmp, "kh")
+        t = imp_target.SshTarget("host", known_hosts=kh)
+        for sudo in (False, True):
+            with mock.patch.object(imp_target.subprocess, "run") as run, mock.patch.object(imp_target.subprocess, "Popen") as popen, \
+                    mock.patch.object(imp_target.os, "geteuid", return_value=0 if sudo else os.geteuid()), \
+                    mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid())} if sudo else {}):
+                run.return_value = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+                popen.return_value = mock.Mock(stdin=io.BytesIO(), stderr=io.BytesIO(), wait=lambda: 0)
+                t._run("true")
+                t.put_tree(self.tmp, [])
+                for call in (run.call_args, popen.call_args):
+                    self.assertEqual(call.kwargs.get("user"), self.pw.pw_uid if sudo else None, (sudo, call))
+
+    def test_give_back_only_inside_data_dir(self):
+        data, other = os.path.join(self.tmp, "data"), os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(data, "backup", "x"))
+        os.makedirs(other)
+        open(os.path.join(data, "known_hosts"), "w").close()
+        open(os.path.join(data, "backup", "x", "a.dat"), "w").close()
+        os.symlink(other, os.path.join(data, "link"))                              # data/ の中から外へのリンクは、たどらない
+        done = []
+        with mock.patch.object(imp_target, "DATA_DIR", data), mock.patch.object(imp_target.os, "geteuid", return_value=0), \
+                mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid())}), \
+                mock.patch.object(imp_target.os, "lchown", side_effect=lambda p, u, g: done.append((p, u, g))):
+            imp_target.give_to_invoker(os.path.join(data, "backup"))
+            imp_target.give_to_invoker(other)                                      # data/ の外
+            imp_target.give_to_invoker(os.path.join(data, "..", "other"))          # ".." でも外
+            self.assertEqual({p for p, _, _ in done}, {os.path.join(data, "backup"), os.path.join(data, "backup", "x"),
+                                                        os.path.join(data, "backup", "x", "a.dat")})
+            done.clear()
+            imp_target.give_to_invoker(data)
+            paths = {p for p, _, _ in done}
+            self.assertIn(os.path.join(data, "link"), paths)                       # リンク自体は戻す
+            self.assertFalse(any(p.startswith(other) for p in paths))              # リンク先には触れない
+            self.assertEqual({(u, g) for _, u, g in done}, {(self.pw.pw_uid, self.pw.pw_gid)})
+        done.clear()
+        with mock.patch.object(imp_target, "DATA_DIR", data), mock.patch.object(imp_target.os, "lchown", side_effect=lambda *a: done.append(a)):
+            imp_target.give_to_invoker(data)                                       # sudo でなければ何もしない
+        self.assertEqual(done, [])
 
 
 # --------------------------------------------------------------------------- 変換済みのセット (zip)

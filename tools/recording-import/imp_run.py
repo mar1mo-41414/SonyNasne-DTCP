@@ -448,6 +448,7 @@ def run(target, jobs, opts, log=print, progress=None, cancel=None):
         for n in imp_db.FACE_GEN + imp_db.FACE_DB:
             with open(os.path.join(bdir, n), "wb") as f:
                 f.write(target.read(f"{imp_db.BUCKET}/{n}"))
+        imp_target.give_to_invoker(imp_target.DATA_DIR)          # sudo で動かしたとき、控えを起動した本人のものにする
         log(f"DB の控えを保存しました: {os.path.dirname(bdir)}")
 
     work = tempfile.mkdtemp(prefix="nasne-import-", dir=work_base)

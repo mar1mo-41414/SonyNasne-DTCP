@@ -176,9 +176,16 @@ def fmt_start(ts):
     return datetime.datetime.fromtimestamp(ts, JST).strftime("%Y-%m-%d %H:%M")
 
 
-def xml_bytes(root):
-    """公式 FW の書き方に合わせる: 空の文字列要素は <x></x>、空のテーブル要素 (…_tbl) は <x/>。"""
+_TEXT_RE = re.compile(rb">([^<>]*)(?=<)")
+
+
+def xml_bytes(root, quot=True):
+    """公式 FW の書き方に合わせる: 空の文字列要素は <x></x>、空のテーブル要素 (…_tbl) は <x/>、
+    本文中の ``"`` は ``&quot;`` (FW が書き直した DB で確かめた。属性の引用符は変えない)。
+    quot=False は、``"`` をそのまま書く (このツールの以前の版が書いた形。読み込みの確認だけに使う)。"""
     body = ET.tostring(root, encoding="utf-8")
+    if quot:
+        body = _TEXT_RE.sub(lambda m: b">" + m.group(1).replace(b'"', b"&quot;"), body)
 
     def fix(m):
         name = m.group(1)
@@ -294,7 +301,7 @@ class BucketDb:
             raise DbError("DB の CRC が合いません")
         root = ET.fromstring(xml)
         # 往復の確認: 書き直しても元と同じになる形式だけを扱う (想定外の FW・形式で壊さないため)
-        if xml_bytes(root) != xml:
+        if xml != xml_bytes(root) and xml != xml_bytes(root, quot=False):          # FW の書き方か、このツールの以前の版の書き方
             raise DbError("この DB の XML は想定した書き方ではありません (対応外の FW かもしれません)")
         if mod.build(xml, level=9, pad=DB_SIZE) != raw:
             raise DbError("この DB は、再暗号化しても元と一致しません (対応外の FW かもしれません)")

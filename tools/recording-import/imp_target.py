@@ -27,6 +27,60 @@ DLM_NAME = "00110022.dlm"
 GROUP_RE = re.compile(r"^\d\d/\d\d$")
 
 
+def invoker():
+    """``sudo`` で起動されたとき、起動した本人の passwd エントリ。root が直接動かしているとき・sudo でないときは None。
+
+    HDD に直接書く (XFS は root の所有) には管理者権限が要るが、ssh の接続に root は要らない。sudo の下の root は、
+    起動した本人の鍵 (``~/.ssh/id_*``) も ssh-agent も使えず、ssh の認証に失敗するので、ssh は本人として動かす。"""
+    if os.name != "posix" or os.geteuid() != 0:
+        return None
+    try:
+        uid = int(os.environ["SUDO_UID"])
+    except (KeyError, ValueError):
+        return None
+    if uid == 0:
+        return None
+    import pwd
+    try:
+        return pwd.getpwuid(uid)
+    except KeyError:
+        return None
+
+
+def ssh_user_kwargs():
+    """ssh のプロセスを、sudo で起動した本人として動かすための subprocess の引数 (そうでなければ空)。"""
+    pw = invoker()
+    if pw is None:
+        return {}
+    env = dict(os.environ, HOME=pw.pw_dir, USER=pw.pw_name, LOGNAME=pw.pw_name)
+    return dict(user=pw.pw_uid, group=pw.pw_gid, extra_groups=os.getgrouplist(pw.pw_name, pw.pw_gid), env=env)
+
+
+def give_to_invoker(path):
+    """sudo で起動したとき、root が作った data/ の下のもの (フォルダなら中身も) の所有者を、起動した本人に戻す。
+
+    戻さないと、あとで普通に起動したときに設定や known_hosts を書けない。data/ の外は触らない。"""
+    pw = invoker()
+    if pw is None:
+        return
+    data = os.path.realpath(DATA_DIR)
+    top = os.path.realpath(path)
+    if top != data and not top.startswith(data + os.sep):
+        return
+
+    def ch(p):
+        try:
+            os.lchown(p, pw.pw_uid, pw.pw_gid)
+        except OSError:
+            pass
+    if os.path.exists(top):
+        ch(top)
+        if os.path.isdir(top):
+            for dp, dn, fn in os.walk(top):
+                for n in dn + fn:
+                    ch(os.path.join(dp, n))
+
+
 def dlm_module():
     """機器 ID と sys1 の探索 (``tools/dat-decrypt/dtcp_id_from_dlm.py``)。"""
     d = os.path.join(HERE, "..", "dat-decrypt")
@@ -206,6 +260,8 @@ class SshTarget(Target):
         self.host, self.user, self.key, self.port = host.strip(), user.strip() or "root", (key or None), int(port or 22)
         self.known_hosts = known_hosts or os.path.join(DATA_DIR, "known_hosts")
         os.makedirs(os.path.dirname(self.known_hosts), exist_ok=True)
+        if known_hosts is None:
+            give_to_invoker(DATA_DIR)                        # ssh は本人として動くので、known_hosts を本人が書けるようにする
         self.base = f"{DISK_PREFIX}/{ROOT_DIR}"
 
     def describe(self):
@@ -222,7 +278,7 @@ class SshTarget(Target):
 
     def _run(self, cmd, data=None, timeout=120, check=True):
         try:
-            p = subprocess.run(self._argv(cmd), input=data, capture_output=True, timeout=timeout)
+            p = subprocess.run(self._argv(cmd), input=data, capture_output=True, timeout=timeout, **ssh_user_kwargs())
         except FileNotFoundError:
             raise TargetError("ssh コマンドが見つかりません (OpenSSH クライアントを入れてください)")
         except subprocess.TimeoutExpired:
@@ -266,7 +322,7 @@ class SshTarget(Target):
 
     def put_tree(self, local_dir, rels, progress=None, cancel=None):
         """tar をパイプで流して書く (1 回の接続で全部)。展開は root で行われ、所有者は root:root になる。"""
-        proc = subprocess.Popen(self._argv(f"cd {self.base} && tar xf -"), stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(self._argv(f"cd {self.base} && tar xf -"), stdin=subprocess.PIPE, stderr=subprocess.PIPE, **ssh_user_kwargs())
         sent = [0]
         err = None
         try:

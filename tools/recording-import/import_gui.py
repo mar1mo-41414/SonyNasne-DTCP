@@ -62,6 +62,7 @@ def save_settings(d):
         with open(SETTINGS, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=2)
             f.write("\n")
+        imp_target.give_to_invoker(imp_target.DATA_DIR)       # sudo で起動したときも、普通の起動で書き直せるように
     except Exception:
         pass                                              # 設定は利便のため。作業は止めない
 
